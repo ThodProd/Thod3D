@@ -1,0 +1,349 @@
+//! Геометрия: меши, параметрические детали, STL.
+use serde::{Deserialize, Serialize};
+use std::{io::Write, path::PathBuf, sync::Arc};
+
+pub type V3 = [f32; 3];
+pub type Tri = [V3; 3];
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Mesh {
+    pub tris: Vec<Tri>,
+}
+
+impl Mesh {
+    pub fn ensure_finite(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.tris.is_empty(), "Сетка пуста");
+        anyhow::ensure!(
+            self.tris
+                .iter()
+                .flatten()
+                .flatten()
+                .all(|x| x.is_finite() && x.abs() <= 1e8),
+            "Сетка содержит недопустимые координаты"
+        );
+        Ok(())
+    }
+
+    pub fn topology(&self) -> (usize, usize, usize, usize) {
+        use std::collections::HashMap;
+        let mut edges = HashMap::<_, (usize, isize)>::new();
+        let mut degenerate = 0;
+        for tri in &self.tris {
+            let key = tri.map(crate::geometry::vertex_key);
+            if key[0] == key[1] || key[1] == key[2] || key[0] == key[2] || normal(tri) == [0.; 3] {
+                degenerate += 1;
+            }
+            for i in 0..3 {
+                let (a, b) = (key[i], key[(i + 1) % 3]);
+                let (pair, sign) = if a < b { ((a, b), 1) } else { ((b, a), -1) };
+                let edge = edges.entry(pair).or_default();
+                edge.0 += 1;
+                edge.1 += sign;
+            }
+        }
+        (
+            edges.values().filter(|e| e.0 == 1).count(),
+            edges.values().filter(|e| e.0 > 2).count(),
+            edges.values().filter(|e| e.0 == 2 && e.1 != 0).count(),
+            degenerate,
+        )
+    }
+
+    pub fn bounds(&self) -> (V3, V3) {
+        let mut lo = [f32::MAX; 3];
+        let mut hi = [f32::MIN; 3];
+        for t in &self.tris {
+            for p in t {
+                for i in 0..3 {
+                    lo[i] = lo[i].min(p[i]);
+                    hi[i] = hi[i].max(p[i]);
+                }
+            }
+        }
+        if self.tris.is_empty() {
+            return ([0.0; 3], [0.0; 3]);
+        }
+        (lo, hi)
+    }
+    pub fn size(&self) -> V3 {
+        let (a, b) = self.bounds();
+        [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
+    }
+    fn quad(&mut self, a: V3, b: V3, c: V3, d: V3, flip: bool) {
+        if flip {
+            self.tris.push([a, c, b]);
+            self.tris.push([a, d, c]);
+        } else {
+            self.tris.push([a, b, c]);
+            self.tris.push([a, c, d]);
+        }
+    }
+    /// Параллелепипед; `skip_top` — без верхней грани, `flip` — нормали внутрь.
+    pub fn add_box(&mut self, lo: V3, hi: V3, skip_top: bool, flip: bool) {
+        let [x0, y0, z0] = lo;
+        let [x1, y1, z1] = hi;
+        self.quad([x0, y0, z0], [x0, y1, z0], [x1, y1, z0], [x1, y0, z0], flip);
+        if !skip_top {
+            self.quad([x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1], flip);
+        }
+        self.quad([x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1], flip);
+        self.quad([x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1], flip);
+        self.quad([x1, y1, z0], [x0, y1, z0], [x0, y1, z1], [x1, y1, z1], flip);
+        self.quad([x0, y1, z0], [x0, y0, z0], [x0, y0, z1], [x0, y1, z1], flip);
+    }
+    /// Цилиндр вдоль Z с основанием в начале координат (центр — в (r, r)).
+    pub fn add_cylinder(&mut self, r: f32, h: f32, seg: u32) {
+        let seg = seg.max(8);
+        let p = |i: u32, z: f32| {
+            let a = i as f32 / seg as f32 * std::f32::consts::TAU;
+            [r + r * a.cos(), r + r * a.sin(), z]
+        };
+        let (c0, c1) = ([r, r, 0.0], [r, r, h]);
+        for i in 0..seg {
+            let j = (i + 1) % seg;
+            self.tris.push([c0, p(j, 0.0), p(i, 0.0)]);
+            self.tris.push([c1, p(i, h), p(j, h)]);
+            self.tris.push([p(i, 0.0), p(j, 0.0), p(j, h)]);
+            self.tris.push([p(i, 0.0), p(j, h), p(i, h)]);
+        }
+    }
+    pub fn write_stl(&self, name: &str, path: &std::path::Path) -> anyhow::Result<()> {
+        if let Some(p) = path.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
+        let mut head = [0u8; 80];
+        let n = name.as_bytes();
+        head[..n.len().min(80)].copy_from_slice(&n[..n.len().min(80)]);
+        f.write_all(&head)?;
+        f.write_all(&(self.tris.len() as u32).to_le_bytes())?;
+        for t in &self.tris {
+            let nrm = normal(t);
+            for v in nrm
+                .iter()
+                .chain(t[0].iter())
+                .chain(t[1].iter())
+                .chain(t[2].iter())
+            {
+                f.write_all(&v.to_le_bytes())?;
+            }
+            f.write_all(&[0, 0])?;
+        }
+        Ok(())
+    }
+    fn read_ascii_stl(s: &str) -> anyhow::Result<Mesh> {
+        let vs: Vec<V3> = s
+            .lines()
+            .filter_map(|l| {
+                let l = l.trim();
+                let r = l.strip_prefix("vertex")?;
+                let c: Vec<f32> = r
+                    .split_whitespace()
+                    .filter_map(|x| x.parse().ok())
+                    .collect();
+                (c.len() == 3).then(|| [c[0], c[1], c[2]])
+            })
+            .collect();
+        anyhow::ensure!(
+            !vs.is_empty() && vs.len() % 3 == 0,
+            "не удалось разобрать STL"
+        );
+        Ok(Mesh {
+            tris: vs.chunks(3).map(|c| [c[0], c[1], c[2]]).collect(),
+        })
+    }
+    pub fn mirror(&mut self, axis: usize) {
+        let (lo, hi) = self.bounds();
+        for t in &mut self.tris {
+            for v in t.iter_mut() {
+                v[axis] = lo[axis] + hi[axis] - v[axis];
+            }
+            t.swap(1, 2); // сохранить направление нормалей
+        }
+    }
+    pub fn scale(&mut self, f: V3) {
+        for t in &mut self.tris {
+            for v in t.iter_mut() {
+                for k in 0..3 {
+                    v[k] *= f[k];
+                }
+            }
+        }
+    }
+    pub fn read_stl(path: &std::path::Path) -> anyhow::Result<Mesh> {
+        let d = std::fs::read(path)?;
+        if d.len() < 84 {
+            return Self::read_ascii_stl(&String::from_utf8_lossy(&d));
+        }
+        let n = u32::from_le_bytes(d[80..84].try_into()?) as usize;
+        if d.len() != 84 + n * 50 {
+            return Self::read_ascii_stl(&String::from_utf8_lossy(&d));
+        }
+        let f = |o: usize| f32::from_le_bytes(d[o..o + 4].try_into().unwrap());
+        let tris = (0..n)
+            .map(|i| {
+                let o = 84 + i * 50 + 12;
+                let v = |k: usize| [f(o + k * 12), f(o + k * 12 + 4), f(o + k * 12 + 8)];
+                [v(0), v(1), v(2)]
+            })
+            .collect();
+        Ok(Mesh { tris })
+    }
+}
+
+pub fn normal(t: &Tri) -> V3 {
+    let u = [t[1][0] - t[0][0], t[1][1] - t[0][1], t[1][2] - t[0][2]];
+    let v = [t[2][0] - t[0][0], t[2][1] - t[0][1], t[2][2] - t[0][2]];
+    let n = [
+        u[1] * v[2] - u[2] * v[1],
+        u[2] * v[0] - u[0] * v[2],
+        u[0] * v[1] - u[1] * v[0],
+    ];
+    let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-9);
+    [n[0] / l, n[1] / l, n[2] / l]
+}
+
+/// Параметры хранятся, чтобы позже менять стенку/размер без потери истории.
+#[derive(Clone, Serialize, Deserialize)]
+pub enum Kind {
+    Box {
+        w: f32,
+        d: f32,
+        h: f32,
+    },
+    Body {
+        w: f32,
+        d: f32,
+        h: f32,
+        wall: f32,
+    },
+    Lid {
+        w: f32,
+        d: f32,
+        wall: f32,
+    },
+    Cylinder {
+        r: f32,
+        h: f32,
+        seg: u32,
+    },
+    Cap {
+        w: f32,
+        d: f32,
+        thickness: f32,
+        wall: f32,
+        gap: f32,
+        lip: f32,
+        body: u32,
+    },
+    Sphere {
+        radius: f32,
+    },
+    Extrusion {
+        points: Vec<[f64; 2]>,
+        height: f32,
+    },
+    Imported,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Part {
+    pub id: u32,
+    pub name: String,
+    pub kind: Kind,
+    pub pos: V3,
+    pub visible: bool,
+    pub locked: bool,
+    pub mesh: Arc<Mesh>,
+    #[serde(default)]
+    pub group: Option<u32>,
+    #[serde(default)]
+    pub color: Option<[u8; 3]>,
+    #[serde(default)]
+    pub source: Option<PathBuf>,
+    #[serde(default)]
+    pub base: Option<Arc<Mesh>>,
+    #[serde(default)]
+    pub holes: Vec<crate::geometry::Hole>,
+}
+
+impl Part {
+    pub fn rebuild(&mut self) -> anyhow::Result<()> {
+        let mut m = Mesh::default();
+        match self.kind {
+            Kind::Box { w, d, h } => m.add_box([0.0; 3], [w, d, h], false, false),
+            Kind::Body { w, d, h, wall: t } => {
+                m.add_box([0.0; 3], [w, d, h], true, false);
+                m.add_box([t, t, t], [w - t, d - t, h], true, true);
+                let (a, b) = ([0.0, 0.0, h], [w, d, h]);
+                let (c, e) = ([t, t, h], [w - t, d - t, h]);
+                m.quad(
+                    [a[0], a[1], h],
+                    [b[0], a[1], h],
+                    [e[0], c[1], h],
+                    [c[0], c[1], h],
+                    false,
+                );
+                m.quad(
+                    [b[0], a[1], h],
+                    [b[0], b[1], h],
+                    [e[0], e[1], h],
+                    [e[0], c[1], h],
+                    false,
+                );
+                m.quad(
+                    [b[0], b[1], h],
+                    [a[0], b[1], h],
+                    [c[0], e[1], h],
+                    [e[0], e[1], h],
+                    false,
+                );
+                m.quad(
+                    [a[0], b[1], h],
+                    [a[0], a[1], h],
+                    [c[0], c[1], h],
+                    [c[0], e[1], h],
+                    false,
+                );
+            }
+            Kind::Lid { w, d, wall } => m.add_box([0.0; 3], [w, d, wall], false, false),
+            Kind::Cylinder { r, h, seg } => m.add_cylinder(r, h, seg),
+            Kind::Cap {
+                w,
+                d,
+                thickness,
+                wall,
+                gap,
+                lip,
+                ..
+            } => {
+                m.add_box([0.; 3], [w, d, thickness], false, false);
+                let mut guide = Mesh::default();
+                let inset = wall + gap;
+                guide.add_box(
+                    [inset, inset, thickness],
+                    [w - inset, d - inset, thickness + lip],
+                    false,
+                    false,
+                );
+                m = crate::geometry::mesh(
+                    &crate::geometry::solid(&m)?.union(&crate::geometry::solid(&guide)?),
+                )?;
+            }
+            Kind::Sphere { radius } => {
+                m = crate::geometry::mesh(&manifold_csg::Manifold::sphere(f64::from(radius), 48))?
+            }
+            Kind::Extrusion { ref points, height } => {
+                m = crate::geometry::extrusion(points, height)?
+            }
+            Kind::Imported => {
+                m = self.base.as_ref().unwrap_or(&self.mesh).as_ref().clone();
+            }
+        }
+        for hole in &self.holes {
+            m = crate::geometry::drill(&m, hole)?;
+        }
+        self.mesh = m.into();
+        Ok(())
+    }
+}

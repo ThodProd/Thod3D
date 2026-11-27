@@ -1,0 +1,794 @@
+//! Типизированные команды и транзакции редактора.
+use crate::{geometry, import, model::*, project_file};
+use anyhow::{bail, ensure, Context, Result};
+use schemars::{schema_for, JsonSchema};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Project {
+    pub parts: Vec<Part>,
+    pub groups: Vec<Group>,
+    pub selection: Vec<u32>,
+    pub face: Option<Face>,
+    pub next_id: u32,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Group {
+    pub id: u32,
+    pub name: String,
+    pub parent: Option<u32>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct Face {
+    pub id: u32,
+    pub triangle: usize,
+    pub point: V3,
+}
+
+impl Project {
+    pub fn add(&mut self, name: &str, kind: Kind, pos: V3) -> u32 {
+        self.next_id += 1;
+        self.parts.push(Part {
+            id: self.next_id,
+            name: name.into(),
+            kind,
+            pos,
+            visible: true,
+            locked: false,
+            mesh: Default::default(),
+            group: None,
+            color: None,
+            base: None,
+            source: None,
+            holes: Vec::new(),
+        });
+        self.next_id
+    }
+
+    pub fn add_group(&mut self, name: &str, parent: Option<u32>) -> u32 {
+        self.next_id += 1;
+        self.groups.push(Group {
+            id: self.next_id,
+            name: name.into(),
+            parent,
+        });
+        self.next_id
+    }
+
+    pub fn get(&mut self, id: u32) -> Result<&mut Part> {
+        self.parts
+            .iter_mut()
+            .find(|p| p.id == id)
+            .with_context(|| format!("Деталь #{id} не найдена"))
+    }
+
+    pub fn part(&self, id: u32) -> Result<&Part> {
+        self.parts
+            .iter()
+            .find(|p| p.id == id)
+            .with_context(|| format!("Деталь #{id} не найдена"))
+    }
+
+    fn edit(&mut self, id: u32) -> Result<&mut Part> {
+        let p = self.get(id)?;
+        ensure!(!p.locked, "Деталь «{}» заблокирована", p.name);
+        Ok(p)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.next_id < u32::MAX - 100_000,
+            "Исчерпаны номера деталей"
+        );
+        let mut ids = HashSet::new();
+        for id in self
+            .parts
+            .iter()
+            .map(|p| p.id)
+            .chain(self.groups.iter().map(|g| g.id))
+        {
+            ensure!(
+                id > 0 && id <= self.next_id && ids.insert(id),
+                "Повреждённые номера деталей или групп"
+            );
+        }
+        for p in &self.parts {
+            p.mesh.ensure_finite()?;
+            ensure!(
+                p.pos.iter().all(|v| v.is_finite() && v.abs() <= 1e8),
+                "Некорректное положение детали"
+            );
+            ensure!(
+                p.group
+                    .is_none_or(|id| self.groups.iter().any(|g| g.id == id)),
+                "Не найдена группа детали"
+            );
+        }
+        for group in &self.groups {
+            let mut parent = group.parent;
+            let mut depth = 0;
+            while let Some(id) = parent {
+                depth += 1;
+                ensure!(
+                    depth <= 32 && id != group.id,
+                    "Циклическая или слишком глубокая вложенность групп"
+                );
+                parent = self
+                    .groups
+                    .iter()
+                    .find(|g| g.id == id)
+                    .context("Отсутствует родительская группа")?
+                    .parent;
+            }
+        }
+        Ok(())
+    }
+
+    fn create(&mut self, name: &str, kind: Kind, pos: V3) -> Result<u32> {
+        let id = self.add(name, kind, pos);
+        self.get(id)?.rebuild()?;
+        self.select(vec![id])?;
+        Ok(id)
+    }
+
+    fn select(&mut self, ids: Vec<u32>) -> Result<()> {
+        let mut unique = HashSet::new();
+        for &id in &ids {
+            self.part(id)?;
+            ensure!(unique.insert(id), "Повторяющийся номер детали");
+        }
+        self.selection = ids;
+        self.face = None;
+        Ok(())
+    }
+
+    pub fn inspect(&self) -> Value {
+        let parts: Vec<_> = self.parts.iter().map(|p| {
+            let (lo, hi) = p.mesh.bounds();
+            json!({ "id":p.id, "name":p.name, "group":p.group, "position":p.pos, "size_mm":p.mesh.size(),
+                "min_mm":std::array::from_fn::<_,3,_>(|i|lo[i]+p.pos[i]), "max_mm":std::array::from_fn::<_,3,_>(|i|hi[i]+p.pos[i]),
+                "visible":p.visible,"locked":p.locked,"parameters":p.kind,"holes":p.holes })
+        }).collect();
+        let face = self.face.and_then(|f| {
+            let p = self.part(f.id).ok()?;
+            let tri = p.mesh.tris.get(f.triangle)?;
+            Some(
+                json!({"id":f.id,"triangle":f.triangle,"local_point":f.point,"normal":normal(tri)}),
+            )
+        });
+        json!({"parts":parts,"groups":self.groups,"selection":self.selection,"face":face})
+    }
+}
+
+pub fn world_mesh(part: &Part) -> Mesh {
+    Mesh {
+        tris: part
+            .mesh
+            .tris
+            .iter()
+            .map(|t| t.map(|v| std::array::from_fn(|i| v[i] + part.pos[i])))
+            .collect(),
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Call {
+    pub name: String,
+    pub args: Value,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Effect {
+    Read,
+    Selection,
+    Edit,
+    File,
+}
+
+pub struct Command {
+    pub name: &'static str,
+    description: &'static str,
+    pub effect: Effect,
+    schema: fn() -> Value,
+    pub defaults: Option<fn(Option<u32>) -> Value>,
+    execute: fn(&mut Project, Value) -> Result<String>,
+}
+
+macro_rules! args {
+    ($name:ident { $($field:ident: $ty:ty),* $(,)? }) => {
+        #[derive(Deserialize, JsonSchema)]
+        #[serde(deny_unknown_fields)]
+        struct $name { $($field: $ty),* }
+    };
+}
+args!(Empty {});
+args!(Id { id: u32 });
+args!(Ids {ids:Vec<u32>});
+args!(Dimensions {w:f32,d:f32,h:f32,name:Option<String>});
+args!(Cylinder {r:f32,h:f32,name:Option<String>});
+args!(Radius { r: f32 });
+args!(Enclosure {w:f32,d:f32,h:f32,wall:f32,gap:Option<f32>});
+args!(Wall { id: u32, wall: f32 });
+args!(Position {
+    id: u32,
+    x: f32,
+    y: f32,
+    z: f32
+});
+args!(Move {id:u32,dx:Option<f32>,dy:Option<f32>,dz:Option<f32>});
+args!(Rename {
+    id: u32,
+    name: String
+});
+args!(Visible {
+    id: u32,
+    visible: bool
+});
+args!(Locked {
+    id: u32,
+    locked: bool
+});
+args!(Array {id:u32,count:u32,step:f32,axis:Option<usize>});
+args!(Axis {
+    id: u32,
+    axis: usize
+});
+args!(Rotate {
+    id: u32,
+    axis: usize,
+    degrees: f32
+});
+args!(Factor {
+    id: u32,
+    factor: f32
+});
+args!(GroupArgs {name:String,ids:Vec<u32>,parent:Option<u32>});
+args!(MoveGroup {ids:Vec<u32>,group:Option<u32>});
+args!(Parent {id:u32,parent:Option<u32>});
+args!(Extrude {points:Vec<[f64;2]>,height:f32});
+args!(Drill {id:u32,diameter:f32,depth:Option<f32>,point:Option<V3>,inward:Option<V3>});
+args!(HoleEdit {id:u32,index:usize,diameter:f32,depth:Option<f32>,point:Option<V3>});
+args!(Plane {
+    id: u32,
+    normal: V3,
+    offset: f32
+});
+args!(Boolean { id: u32, tool: u32 });
+args!(Align {ids:Vec<u32>,axis:usize,anchor:String});
+args!(FaceArgs {
+    id: u32,
+    triangle: usize,
+    point: V3
+});
+args!(Points { a: V3, b: V3 });
+args!(Import {path:PathBuf,scale:Option<f32>});
+args!(Export {path:PathBuf,ids:Option<Vec<u32>>,format:Option<String>,separate:Option<bool>});
+
+pub fn registry() -> Vec<Command> {
+    use Effect::*;
+    macro_rules! cmd {
+        ($name:literal,$desc:literal,$effect:ident,$args:ident,$p:ident,$a:ident,$body:block $(, $defaults:expr)?) => {
+            Command {
+                name:$name, description:$desc, effect:$effect,
+                schema:|| serde_json::to_value(schema_for!($args)).expect("command schema"),
+                defaults: cmd!(@defaults $($defaults)?),
+                execute: |$p, raw| {
+                    let $a: $args = serde_json::from_value(raw).context("Проверьте параметры команды")?;
+                    $body
+                },
+            }
+        };
+        (@defaults) => { None };
+        (@defaults $defaults:expr) => { Some($defaults) };
+    }
+    vec![
+        cmd!("inspect_project","Дерево, габариты, параметры, выделение и выбранная точка",Read,Empty,p,_a,{Ok(p.inspect().to_string())}),
+        cmd!("select_part","Выбрать детали по списку ids",Selection,Ids,p,a,{p.select(a.ids)?;Ok("Выделение обновлено".into())}),
+        cmd!("select_face","Выбрать треугольник и точку в локальных координатах детали",Selection,FaceArgs,p,a,{
+            let part = p.part(a.id)?;
+            ensure!(part.visible && a.triangle < part.mesh.tris.len() && a.point.iter().all(|x| x.is_finite()), "Грань недоступна");
+            p.select(vec![a.id])?;
+            p.face = Some(Face {id:a.id,triangle:a.triangle,point:a.point});
+            Ok("Грань выбрана".into())
+        }),
+        cmd!("create_box","Создать параллелепипед в миллиметрах",Edit,Dimensions,p,a,{
+            positive(&[a.w,a.d,a.h])?;
+            let id = p.create(a.name.as_deref().unwrap_or("Бокс"),Kind::Box{w:a.w,d:a.d,h:a.h},[0.;3])?;
+            Ok(format!("Создан бокс #{id}"))
+        }, |_|json!({"w":40,"d":30,"h":20})),
+        cmd!("create_cylinder","Создать цилиндр по радиусу и высоте в мм",Edit,Cylinder,p,a,{
+            positive(&[a.r,a.h])?;
+            let id=p.create(a.name.as_deref().unwrap_or("Цилиндр"),Kind::Cylinder{r:a.r,h:a.h,seg:64},[0.;3])?;
+            Ok(format!("Создан цилиндр #{id}"))
+        }, |_|json!({"r":10,"h":20})),
+        cmd!("create_sphere","Создать сферу по радиусу в мм",Edit,Radius,p,a,{
+            positive(&[a.r])?;
+            let id=p.create("Сфера",Kind::Sphere{radius:a.r},[0.;3])?;
+            p.get(id)?.pos[2] = a.r;
+            Ok(format!("Создана сфера #{id}"))
+        }, |_|json!({"r":10})),
+        cmd!("make_enclosure","Создать корпус и отдельную крышку с посадочным бортиком, размеры и зазор в мм",Edit,Enclosure,p,a,{
+            let (w,d,h,wall)=(a.w,a.d,a.h,a.wall);
+            positive(&[w,d,h,wall])?;
+            let gap=a.gap.unwrap_or(0.25);
+            let lip=(h-wall).min(3.)*0.75;
+            ensure!(gap>=0. && 2.*(wall+gap)<w.min(d) && h>wall, "Стенка и зазор должны помещаться внутри корпуса");
+            let b=p.create("Корпус",Kind::Body{w,d,h,wall},[0.;3])?;
+            let l=p.create("Крышка",Kind::Cap{w,d,thickness:wall,wall,gap,lip,body:b},[w+10.,0.,0.])?;
+            let group=p.add_group("Коробка",None);
+            p.get(b)?.group=Some(group);p.get(l)?.group=Some(group);
+            p.select(vec![b])?;
+            Ok(format!("Корпус #{b}, крышка #{l}. {w} × {d} × {h} мм, стенка {wall} мм, зазор на сторону {gap} мм"))
+        }, |_|json!({"w":80,"d":50,"h":25,"wall":2,"gap":0.25})),
+        cmd!("set_wall","Задать толщину стенки корпуса и подогнать его крышку. Наружные размеры сохраняются",Edit,Wall,p,a,{
+            let part=p.edit(a.id)?;
+            let Kind::Body{w,d,h,wall}= &mut part.kind else {bail!("У детали нет параметра «Стенка»")};
+            positive(&[a.wall])?;
+            ensure!(a.wall*2.<w.min(*d) && a.wall<*h,"Стенка не помещается внутри корпуса");
+            let cavity=*h-a.wall;
+            *wall=a.wall;
+            part.rebuild()?;
+            for lid in &mut p.parts {
+                if let Kind::Cap{w,d,wall,gap,lip,body,..}=&mut lid.kind {
+                    if *body==a.id {
+                        ensure!(!lid.locked && 2.*(a.wall+*gap)<w.min(*d),"Связанная крышка заблокирована или не помещается");
+                        *wall=a.wall; *lip=cavity.min(3.)*0.75;
+                        lid.rebuild()?;
+                    }
+                }
+            }
+            p.face=None;
+            Ok(format!("Стенка #{}: {} мм",a.id,a.wall))
+        }, |id|json!({"id":id,"wall":3})),
+        cmd!("move_part","Сдвинуть деталь по осям на указанное число мм",Edit,Move,p,a,{
+            let part=p.edit(a.id)?;
+            let delta=[a.dx.unwrap_or_default(),a.dy.unwrap_or_default(),a.dz.unwrap_or_default()];
+            part.pos=std::array::from_fn(|i|part.pos[i]+delta[i]);
+            Ok(format!("Положение #{}: {:?} мм",a.id,part.pos))
+        }, |id|json!({"id":id,"dx":10})),
+        cmd!("set_position","Задать точное положение детали в мм",Edit,Position,p,a,{
+            p.edit(a.id)?.pos=[a.x,a.y,a.z];
+            Ok(format!("Положение #{}: {}, {}, {} мм",a.id,a.x,a.y,a.z))
+        }),
+        cmd!("set_visible","Показать или скрыть деталь",Edit,Visible,p,a,{
+            p.get(a.id)?.visible=a.visible;
+            Ok(format!("Видимость детали #{} изменена",a.id))
+        }),
+        cmd!("set_locked","Заблокировать или разблокировать деталь",Edit,Locked,p,a,{
+            p.get(a.id)?.locked=a.locked;
+            Ok(format!("Блокировка детали #{} изменена",a.id))
+        }),
+        cmd!("rename_part","Переименовать деталь",Edit,Rename,p,a,{
+            name(&a.name)?;
+            p.edit(a.id)?.name=a.name;
+            Ok(format!("Деталь #{} переименована",a.id))
+        }),
+        cmd!("delete_part","Удалить деталь из проекта. Доступна отмена",Edit,Id,p,a,{
+            p.edit(a.id)?; remove(p,a.id); Ok(format!("Деталь #{} удалена",a.id))
+        }),
+        cmd!("duplicate_part","Создать копию детали рядом с оригиналом",Edit,Id,p,a,{
+            let src=p.part(a.id)?.clone();
+            let id = duplicate(p,&src,0,src.mesh.size()[0]+10.," (копия)");
+            p.select(vec![id])?;
+            Ok(format!("Создана копия #{id}"))
+        }, |id|json!({"id":id})),
+        cmd!("array_part","Создать линейный массив: count включает оригинал, axis 0=X 1=Y 2=Z",Edit,Array,p,a,{
+            let ax = axis(a.axis.unwrap_or(0))?;
+            ensure!((2..=200).contains(&a.count) && a.step!=0.,"Укажите 2–200 деталей и ненулевой шаг");
+            let src=p.part(a.id)?.clone();
+            let mut ids=vec![a.id];
+            for i in 1..a.count { ids.push(duplicate(p,&src,ax,a.step*i as f32,&format!(" {}",i+1))); }
+            p.select(ids)?;
+            Ok(format!("Массив: {} деталей, шаг {} мм",a.count,a.step))
+        }, |id|json!({"id":id,"count":3,"step":20,"axis":0})),
+        cmd!("mirror_part","Отразить сетку по оси: 0=X 1=Y 2=Z",Edit,Axis,p,a,{
+            let part=p.edit(a.id)?;
+            let mut mesh=part.mesh.as_ref().clone();
+            mesh.mirror(axis(a.axis)?);
+            bake(part,mesh); p.face=None;
+            Ok("Деталь отражена".into())
+        }, |id|json!({"id":id,"axis":0})),
+        cmd!("scale_part","Масштабировать относительно начала детали",Edit,Factor,p,a,{
+            positive(&[a.factor])?;
+            let part=p.edit(a.id)?;
+            let mut mesh=part.mesh.as_ref().clone();
+            mesh.scale([a.factor;3]);
+            bake(part,mesh); p.face=None;
+            Ok(format!("Масштаб ×{}",a.factor))
+        }, |id|json!({"id":id,"factor":1.5})),
+        cmd!("rotate_part","Повернуть сетку на degrees вокруг оси: 0=X 1=Y 2=Z",Edit,Rotate,p,a,{
+            let k=axis(a.axis)?;
+            let (i,j)=((k+1)%3,(k+2)%3);
+            let (s,c)=a.degrees.to_radians().sin_cos();
+            let part=p.edit(a.id)?;
+            let mut mesh=part.mesh.as_ref().clone();
+            for v in mesh.tris.iter_mut().flatten() { let (x,y)=(v[i],v[j]); v[i]=x*c-y*s;v[j]=x*s+y*c; }
+            bake(part,mesh); p.face=None;
+            Ok(format!("Поворот на {}°",a.degrees))
+        }, |id|json!({"id":id,"axis":2,"degrees":90})),
+        cmd!("drop_to_bed","Уложить деталь на Z=0",Edit,Id,p,a,{
+            let part=p.edit(a.id)?;
+            part.pos[2] = -part.mesh.bounds().0[2];
+            Ok("Деталь уложена на стол".into())
+        }, |id|json!({"id":id})),
+        cmd!("isolate","Показать только выбранные детали",Edit,Ids,p,a,{
+            ensure!(!a.ids.is_empty(),"Выберите детали");
+            for id in &a.ids { p.part(*id)?; }
+            for part in &mut p.parts { part.visible=a.ids.contains(&part.id); }
+            p.select(a.ids)?;
+            Ok("Выделение изолировано".into())
+        }),
+        cmd!("show_all","Показать все детали",Edit,Empty,p,_a,{
+            for part in &mut p.parts { part.visible=true; }
+            Ok("Показаны все детали".into())
+        }),
+        cmd!("group","Создать группу и поместить в неё детали. parent — родительская группа",Edit,GroupArgs,p,a,{
+            name(&a.name)?; valid_group(p,a.parent)?;
+            let group=p.add_group(&a.name,a.parent);
+            for id in a.ids { p.edit(id)?.group=Some(group); }
+            Ok(format!("Группа «{}» #{group}",a.name))
+        }),
+        cmd!("move_to_group","Перенести детали в группу или в корень при group=null",Edit,MoveGroup,p,a,{
+            valid_group(p,a.group)?;
+            for id in a.ids { p.edit(id)?.group=a.group; }
+            Ok("Детали перемещены в дереве".into())
+        }),
+        cmd!("move_group","Перенести группу под другую группу или в корень",Edit,Parent,p,a,{
+            valid_group(p,a.parent)?;
+            p.groups.iter_mut().find(|g|g.id==a.id).context("Группа не найдена")?.parent=a.parent;
+            Ok("Группа перемещена".into())
+        }),
+        cmd!("ungroup","Удалить группу с переносом её содержимого к родителю",Edit,Id,p,a,{
+            let parent=p.groups.iter().find(|g|g.id==a.id).context("Группа не найдена")?.parent;
+            for part in &mut p.parts { if part.group==Some(a.id) {part.group=parent;} }
+            for group in &mut p.groups { if group.parent==Some(a.id) {group.parent=parent;} }
+            p.groups.retain(|g|g.id!=a.id);
+            Ok("Группа раскрыта".into())
+        }),
+        cmd!("align","Выровнять ids по первой детали. anchor: min, center, max. axis: 0=X, 1=Y, 2=Z",Edit,Align,p,a,{
+            let axis=axis(a.axis)?;
+            let anchor=|part:&Part| -> Result<f32> {
+                let (lo,hi)=part.mesh.bounds();
+                let x=match a.anchor.as_str() {"min"=>lo[axis],"max"=>hi[axis],"center"=>(lo[axis]+hi[axis])*0.5,_=>bail!("Допустимы min, center, max")};
+                Ok(part.pos[axis]+x)
+            };
+            let first=*a.ids.first().context("Выберите опорную деталь")?;
+            let target=anchor(p.part(first)?)?;
+            for id in a.ids.into_iter().skip(1) { let part=p.edit(id)?;part.pos[axis]+=target-anchor(part)?; }
+            Ok("Детали выровнены".into())
+        }),
+        cmd!("extrude_sketch","Выдавить замкнутый XY-контур по высоте (мм); повторять первую точку не нужно",Edit,Extrude,p,a,{
+            let m=geometry::extrusion(&a.points,a.height)?;
+            let id=p.add("Эскиз",Kind::Extrusion{points:a.points,height:a.height},[0.;3]);
+            p.get(id)?.mesh=m.into();p.select(vec![id])?;
+            Ok(format!("Контур выдавлен, деталь #{id}"))
+        }, |_|json!({"points":[[0,0],[30,0],[30,20],[0,20]],"height":10})),
+        cmd!("drill","Высверлить отверстие, диаметр мм. Для сквозного depth=null, для глухого глубина мм. Без point/inward используется точка выбранной грани. Явные координаты локальные",Edit,Drill,p,a,{
+            let face=p.face.filter(|face|face.id==a.id);
+            let part=p.edit(a.id)?;
+            let (point,inward)=match (a.point,a.inward) {
+                (Some(point),Some(axis))=>(point,axis),
+                (None,None)=>{
+                    let face=face.context("Выберите точку грани на сцене или укажите point и inward")?;
+                    (face.point,normal(part.mesh.tris.get(face.triangle).context("Грань уже изменилась")?).map(|x|-x))
+                }
+                _=>bail!("Укажите одновременно point и inward"),
+            };
+            let hole=geometry::Hole{point,inward,diameter:a.diameter,depth:a.depth};
+            if matches!(part.kind,Kind::Imported) && part.base.is_none() {part.base=Some(part.mesh.clone());}
+            let result=geometry::drill(&part.mesh,&hole)?;
+            part.mesh=result.into();part.holes.push(hole);
+            p.face=None;
+            Ok(format!("Деталь #{}: отверстие Ø{} мм, {}",a.id,a.diameter,a.depth.map_or_else(||"сквозное".into(),|d|format!("глубина {d} мм"))))
+        }, |id|json!({"id":id,"diameter":5,"depth":null})),
+        cmd!("edit_hole","Изменить параметры сохранённого отверстия. index начинается с 0",Edit,HoleEdit,p,a,{
+            let part=p.edit(a.id)?;
+            let hole=part.holes.get_mut(a.index).context("Отверстие не найдено")?;
+            hole.diameter=a.diameter;hole.depth=a.depth;
+            if let Some(point)=a.point {hole.point=point;}
+            part.rebuild()?;p.face=None;
+            Ok("Отверстие обновлено".into())
+        }),
+        cmd!("cut_by_plane","Разрезать деталь мировой плоскостью dot(normal,p)=offset и сохранить обе половины",Edit,Plane,p,a,{
+            let part=p.edit(a.id)?;
+            let n=geometry::unit(a.normal)?;
+            let solid=geometry::solid(&part.mesh)?;
+            let (a_half,b_half)=solid.split_by_plane(n.map(f64::from),f64::from(a.offset-geometry::dot(n,part.pos)));
+            let (left,right)=(geometry::mesh(&a_half)?,geometry::mesh(&b_half)?);
+            let src=part.clone();
+            bake(part,left);
+            let id=duplicate(p,&src,0,0.," (разрез)");
+            bake(p.get(id)?,right);
+            p.select(vec![a.id,id])?;
+            Ok(format!("Разрез: детали #{} и #{id}",a.id))
+        }, |id|json!({"id":id,"normal":[0,0,1],"offset":5})),
+        cmd!("merge_bodies","Объединить два замкнутых тела id и tool",Edit,Boolean,p,a,{
+            boolean(p,a.id,a.tool,true)
+        }, |id|json!({"id":id,"tool":null})),
+        cmd!("subtract_bodies","Вычесть замкнутое тело tool из id. Инструмент скрывается",Edit,Boolean,p,a,{
+            boolean(p,a.id,a.tool,false)
+        }, |id|json!({"id":id,"tool":null})),
+        cmd!("split_loose_shells","Разбить сетку на несвязанные оболочки",Edit,Id,p,a,{
+            let part=p.edit(a.id)?;
+            let pieces=geometry::shells(&part.mesh);
+            ensure!(pieces.len()>1 && pieces.len()<=20000,"Нужны 2–20 000 несвязанных оболочек");
+            let src=part.clone();
+            let mut ids=Vec::with_capacity(pieces.len());
+            for (i,piece) in pieces.into_iter().enumerate() {
+                let id=if i==0 {a.id} else {duplicate(p,&src,0,0.,&format!(" ({})",i+1))};
+                bake(p.get(id)?,piece);ids.push(id);
+            }
+            let count=ids.len();p.select(ids)?;
+            Ok(format!("Выделено оболочек: {count}"))
+        }, |id|json!({"id":id})),
+        cmd!("repair_mesh","Удалить повторные и вырожденные треугольники с предпросмотром",Edit,Id,p,a,{
+            let part=p.edit(a.id)?;
+            let m=geometry::repair(&part.mesh)?;
+            let count=part.mesh.tris.len()-m.tris.len();bake(part,m);p.face=None;
+            Ok(format!("Удалено треугольников: {count}"))
+        }, |id|json!({"id":id})),
+        cmd!("measure","Габариты, число оболочек и проверка рёбер детали",Read,Id,p,a,{
+            Ok(report(p.part(a.id)?))
+        }, |id|json!({"id":id})),
+        cmd!("measure_distance","Расстояние между двумя мировыми точками в мм",Read,Points,_p,a,{
+            let d:V3=std::array::from_fn(|i| a.b[i]-a.a[i]);
+            Ok(format!("Расстояние: {:.3} мм",geometry::dot(d,d).sqrt()))
+        }),
+        cmd!("validate_for_print","Проверить сетки перед экспортом: замкнутость, согласованность и размеры",Read,Ids,p,a,{
+            Ok(a.ids.into_iter().map(|id|p.part(id).map(print_report)).collect::<Result<Vec<_>>>()?.join("\n"))
+        }),
+        cmd!("import","Импортировать STL, OBJ или 3MF из указанного пользователем пути. scale задаёт число мм в единице STL и OBJ",Edit,Import,p,a,{
+            import::import(p,&a.path,a.scale.unwrap_or(1.))
+        }),
+        cmd!("export","Экспортировать ids (по умолчанию видимые) в выбранный путь. separate=true: путь к папке и format stl или 3mf",File,Export,p,a,{
+            export(p,a)
+        }),
+        cmd!("save_project","Сохранить редактируемый проект в указанный пользователем файл. Требуется подтверждение",File,Import,p,a,{
+            ensure!(a.path.extension().is_some_and(|s|s.eq_ignore_ascii_case("thod3d")),"Нужно расширение .thod3d");
+            project_file::save(&a.path,p)?;
+            Ok(format!("Проект сохранён: {}",a.path.display()))
+        }),
+    ]
+}
+
+fn positive(numbers: &[f32]) -> Result<()> {
+    ensure!(
+        numbers
+            .iter()
+            .all(|x| x.is_finite() && (0.0001..=1e6).contains(x)),
+        "Размеры должны быть от 0,0001 до 1 000 000 мм"
+    );
+    Ok(())
+}
+fn name(s: &str) -> Result<()> {
+    ensure!(
+        !s.trim().is_empty() && s.chars().count() <= 160 && !s.chars().any(char::is_control),
+        "Введите название длиной до 160 символов"
+    );
+    Ok(())
+}
+fn axis(k: usize) -> Result<usize> {
+    ensure!(k < 3, "Ось: 0 = X, 1 = Y, 2 = Z");
+    Ok(k)
+}
+fn valid_group(p: &Project, group: Option<u32>) -> Result<()> {
+    ensure!(
+        group.is_none_or(|id| p.groups.iter().any(|g| g.id == id)),
+        "Группа не найдена"
+    );
+    Ok(())
+}
+fn duplicate(p: &mut Project, src: &Part, axis: usize, delta: f32, suffix: &str) -> u32 {
+    let mut copy = src.clone();
+    p.next_id += 1;
+    copy.id = p.next_id;
+    copy.name.push_str(suffix);
+    copy.pos[axis] += delta;
+    p.parts.push(copy);
+    p.next_id
+}
+fn remove(p: &mut Project, id: u32) {
+    p.parts.retain(|part| part.id != id);
+    p.selection.retain(|&selected| selected != id);
+    if p.face.is_some_and(|face| face.id == id) {
+        p.face = None;
+    }
+}
+fn bake(part: &mut Part, mesh: Mesh) {
+    part.kind = Kind::Imported;
+    part.mesh = mesh.into();
+    part.base = None;
+    part.holes.clear();
+}
+fn boolean(p: &mut Project, id: u32, tool: u32, union: bool) -> Result<String> {
+    ensure!(id != tool, "Выберите две разные детали");
+    let b = p.part(tool)?;
+    ensure!(!b.locked || !union, "Инструмент заблокирован");
+    let b = geometry::solid(&world_mesh(b))?;
+    let a = p.edit(id)?;
+    let [x, y, z] = a.pos.map(f64::from);
+    let b = b.translate(-x, -y, -z);
+    let original = geometry::solid(&a.mesh)?;
+    let output = if union {
+        original.union(&b)
+    } else {
+        original.difference(&b)
+    };
+    let m = geometry::mesh(&output)?;
+    ensure!(
+        union || output.volume() < original.volume() - 1e-5,
+        "Тела не пересекаются"
+    );
+    bake(a, m);
+    if union {
+        remove(p, tool);
+    } else {
+        p.get(tool)?.visible = false;
+    }
+    p.select(vec![id])?;
+    Ok(if union {
+        "Тела объединены".into()
+    } else {
+        "Инструмент вычтен".into()
+    })
+}
+pub fn report(part: &Part) -> String {
+    let [x, y, z] = part.mesh.size();
+    let (open, nonmanifold, winding, degenerate) = part.mesh.topology();
+    format!("{} (#{}): {x:.2} × {y:.2} × {z:.2} мм · открытые рёбра: {open}, неманифолдные: {nonmanifold}, несогласованные: {winding}, вырожденные грани: {degenerate}",part.name,part.id)
+}
+pub fn print_report(part: &Part) -> String {
+    use crate::intersection::Diagnostic;
+    let intersection = match crate::intersection::check(&part.mesh) {
+        Diagnostic::Found => "обнаружены признаки самопересечения",
+        Diagnostic::Clear => "самопересечения между несмежными треугольниками не обнаружены",
+        Diagnostic::Limit => "проверка самопересечений достигла лимита",
+    };
+    format!("{} · {intersection}", report(part))
+}
+fn save_export(path: &Path, format: &str, parts: &[&Part], overwrite: bool) -> Result<()> {
+    let folder = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let temp = tempfile::NamedTempFile::new_in(folder)?;
+    if format == "stl" {
+        let tris = parts.iter().flat_map(|p| world_mesh(p).tris).collect();
+        Mesh { tris }.write_stl("Thod3D", temp.path())?;
+    } else {
+        let objects: Vec<_> = parts
+            .iter()
+            .map(|part| (part.name.clone(), world_mesh(part), part.color))
+            .collect();
+        crate::export3mf::write_3mf(&objects, temp.path())?;
+    }
+    if overwrite {
+        temp.persist(path)?;
+    } else {
+        temp.persist_noclobber(path)?;
+    }
+    Ok(())
+}
+fn export(p: &Project, a: Export) -> Result<String> {
+    let parts: Vec<_> = match a.ids {
+        Some(ids) => ids
+            .into_iter()
+            .map(|id| p.part(id))
+            .collect::<Result<_>>()?,
+        None => p.parts.iter().filter(|p| p.visible).collect(),
+    };
+    ensure!(!parts.is_empty(), "Нет деталей для экспорта");
+    let separate = a.separate.unwrap_or(false);
+    let format = if separate {
+        a.format.as_deref().unwrap_or("stl")
+    } else {
+        a.path.extension().and_then(|s| s.to_str()).unwrap_or("")
+    }
+    .to_ascii_lowercase();
+    ensure!(
+        ["stl", "3mf"].contains(&format.as_str()),
+        "Доступен экспорт STL и 3MF"
+    );
+    let diagnostics = parts
+        .iter()
+        .map(|part| print_report(part))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let quantity = if separate {
+        ensure!(a.path.is_dir(), "Выберите существующую папку");
+        let mut targets = Vec::<PathBuf>::new();
+        for part in parts {
+            let file: String = part
+                .name
+                .chars()
+                .take(75)
+                .map(|c| {
+                    if c.is_alphanumeric() || c == '-' || c == ' ' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let path = a
+                .path
+                .join(format!("{}-{}.{}", part.id, file.trim(), format));
+            if let Err(e) = save_export(&path, &format, &[part], false) {
+                for target in &targets {
+                    let _ = std::fs::remove_file(target);
+                }
+                return Err(e).context(format!("Не удалось записать {}", path.display()));
+            }
+            targets.push(path);
+        }
+        targets.len()
+    } else {
+        if let Ok(target) = a.path.canonicalize() {
+            ensure!(
+                !p.parts
+                    .iter()
+                    .any(|part| part.source.as_ref() == Some(&target)),
+                "Выберите новое имя для экспорта. Этот файл использован при импорте."
+            );
+        }
+        save_export(&a.path, &format, &parts, true)?;
+        1
+    };
+    Ok(format!(
+        "Сохранено файлов: {quantity}. {}\n{diagnostics}",
+        a.path.display()
+    ))
+}
+
+pub fn call(p: &mut Project, command: &Call) -> Result<String> {
+    let spec = registry()
+        .into_iter()
+        .find(|c| c.name == command.name)
+        .with_context(|| format!("Неизвестная команда «{}»", command.name))?;
+    let mut candidate = p.clone();
+    let note = (spec.execute)(&mut candidate, command.args.clone())?;
+    if spec.effect == Effect::Edit {
+        candidate.validate()?;
+    }
+    if matches!(spec.effect, Effect::Edit | Effect::Selection) {
+        *p = candidate;
+    }
+    Ok(note)
+}
+
+pub fn effect(name: &str) -> Result<Effect> {
+    registry()
+        .into_iter()
+        .find(|cmd| cmd.name == name)
+        .map(|cmd| cmd.effect)
+        .with_context(|| format!("Неизвестная команда «{name}»"))
+}
+pub fn command_schema(name: &str) -> Option<Value> {
+    registry()
+        .into_iter()
+        .find(|c| c.name == name)
+        .map(|c| (c.schema)())
+}
+pub fn tools_prompt() -> String {
+    registry()
+        .iter()
+        .map(|c| {
+            let schema = (c.schema)();
+            let properties = &schema["properties"];
+            format!(
+                "{}: {}. Аргументы: {}. Обязательные: {}",
+                c.name, c.description, properties, schema["required"]
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}

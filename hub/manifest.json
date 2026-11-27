@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "hubApi": 1,
+  "id": "thod3d",
+  "name": "Thod3D",
+  "version": "0.1.0",
+  "platform": "win-x64",
+  "mode": "standalone",
+  "primaryLanguage": "Rust",
+  "launch": { "executable": "app/thod3d.exe", "arguments": [] },
+  "permissions": []
+}

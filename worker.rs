@@ -1,0 +1,229 @@
+use crate::{
+    ai,
+    commands::{self, Call, Effect, Project},
+};
+use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    io::{BufReader, BufWriter},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+};
+
+#[derive(Serialize, Deserialize)]
+pub enum Job {
+    Preview {
+        project: Project,
+        calls: Vec<Call>,
+    },
+    Infer {
+        project: Project,
+        model: PathBuf,
+        prompt: String,
+    },
+    Download {
+        target: PathBuf,
+    },
+    File {
+        project: Project,
+        call: Call,
+    },
+    CheckExport {
+        project: Project,
+        call: Call,
+    },
+    Open {
+        path: PathBuf,
+    },
+    Autosave {
+        project: Project,
+        target: PathBuf,
+    },
+}
+#[derive(Serialize, Deserialize)]
+pub struct Preview {
+    pub project: Project,
+    pub notes: Vec<String>,
+    pub edited: bool,
+    pub selection_changed: bool,
+    pub files: Vec<Call>,
+}
+#[derive(Serialize, Deserialize)]
+pub enum Output {
+    Preview(Preview),
+    Inferred(ai::Plan, Preview),
+    Model(PathBuf),
+    Note(String),
+    ExportCheck(Call, String),
+    Open(Project, PathBuf),
+    Autosaved,
+}
+pub fn preview(mut project: Project, calls: &[Call], progress: &Path) -> Result<Preview> {
+    ensure!(calls.len() <= 256, "В последовательности больше 256 команд");
+    let mut result = Preview {
+        project: Project::default(),
+        notes: Vec::new(),
+        edited: false,
+        selection_changed: false,
+        files: Vec::new(),
+    };
+    let mut deferred = false;
+    for (i, call) in calls.iter().enumerate() {
+        match ai::allowed(call)? {
+            Effect::File => {
+                deferred = true;
+                result.notes.push(format!(
+                    "После подтверждения: {} → {}",
+                    call.name, call.args["path"]
+                ));
+                result.files.push(call.clone());
+            }
+            effect => {
+                ensure!(
+                    !deferred,
+                    "Файловые команды должны идти после правок и проверок"
+                );
+                let _ = fs::write(
+                    progress,
+                    format!("Операция {} из {} · {}", i + 1, calls.len(), call.name),
+                );
+                let note = commands::call(&mut project, call)
+                    .with_context(|| format!("{}: ошибка команды {}", i + 1, call.name))?;
+                result.notes.push(note);
+                result.edited |= effect == Effect::Edit;
+                result.selection_changed |= effect == Effect::Selection;
+            }
+        }
+    }
+    result.project = project;
+    Ok(result)
+}
+pub fn hidden(path: &Path) -> Command {
+    let mut cmd = Command::new(path);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
+pub fn run(dir: &Path) -> Result<()> {
+    let input = BufReader::new(fs::File::open(dir.join("job.json"))?);
+    let progress = dir.join("progress.txt");
+    let result = (|| -> Result<Output> {
+        match serde_json::from_reader(input)? {
+            Job::Preview { project, calls } => {
+                Ok(Output::Preview(preview(project, &calls, &progress)?))
+            }
+            Job::Infer {
+                project,
+                model,
+                prompt,
+            } => {
+                let plan = ai::plan(&model, &project, &prompt, &progress)?;
+                let output = preview(project, &plan.commands, &progress)?;
+                Ok(Output::Inferred(plan, output))
+            }
+            Job::Download { target } => {
+                ai::download(&target, &progress)?;
+                Ok(Output::Model(target))
+            }
+            Job::File { mut project, call } => {
+                ensure!(
+                    commands::effect(&call.name)? == Effect::File,
+                    "Ожидалась файловая команда"
+                );
+                Ok(Output::Note(commands::call(&mut project, &call)?))
+            }
+            Job::CheckExport { mut project, call } => {
+                let _ = fs::write(&progress, "Проверка геометрии перед экспортом");
+                let validation = Call {
+                    name: "validate_for_print".into(),
+                    args: serde_json::json!({"ids": call.args["ids"]}),
+                };
+                Ok(Output::ExportCheck(
+                    call,
+                    commands::call(&mut project, &validation)?,
+                ))
+            }
+            Job::Open { path } => Ok(Output::Open(crate::project_file::load(&path)?, path)),
+            Job::Autosave { project, target } => {
+                crate::project_file::save(&target, &project)?;
+                Ok(Output::Autosaved)
+            }
+        }
+    })()
+    .map_err(|e| format!("{e:#}"));
+    serde_json::to_writer(
+        BufWriter::new(fs::File::create(dir.join("result.json"))?),
+        &result,
+    )?;
+    if result.is_err() && dir.join("progress.llama.log").exists() {
+        let logs = crate::project_file::data_dir().join("logs");
+        let _ = fs::create_dir_all(&logs);
+        let _ = fs::copy(dir.join("progress.llama.log"), logs.join("llama.log"));
+    }
+    Ok(())
+}
+
+pub struct Process {
+    dir: tempfile::TempDir,
+    child: Child,
+}
+impl Process {
+    pub fn start(job: Job) -> Result<Self> {
+        let cache = crate::project_file::data_dir().join("runtime");
+        fs::create_dir_all(&cache)?;
+        let dir = tempfile::tempdir_in(&cache)?;
+        serde_json::to_writer(
+            BufWriter::new(fs::File::create(dir.path().join("job.json"))?),
+            &job,
+        )?;
+        let child = hidden(&std::env::current_exe()?)
+            .arg("--worker")
+            .arg(dir.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(dir.path().join("error.log"))?)
+            .spawn()?;
+        Ok(Self { dir, child })
+    }
+    pub fn progress(&self) -> String {
+        fs::read_to_string(self.dir.path().join("progress.txt"))
+            .unwrap_or_else(|_| "Подготовка…".into())
+    }
+    pub fn poll(&mut self) -> Result<Option<Result<Output, String>>> {
+        let Some(exit) = self.child.try_wait()? else {
+            return Ok(None);
+        };
+        let error = || fs::read_to_string(self.dir.path().join("error.log")).unwrap_or_default();
+        ensure!(
+            exit.success(),
+            "Рабочий процесс завершился: {exit}. {}",
+            error()
+        );
+        let reader = BufReader::new(fs::File::open(self.dir.path().join("result.json"))?);
+        Ok(Some(serde_json::from_reader(reader).context(
+            "Не удалось прочитать результат рабочего процесса",
+        )?))
+    }
+}
+impl Drop for Process {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            #[cfg(windows)]
+            {
+                let taskkill = std::env::var_os("SystemRoot")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("C:/Windows"))
+                    .join("System32/taskkill.exe");
+                let _ = hidden(&taskkill)
+                    .args(["/PID", &self.child.id().to_string(), "/T", "/F"])
+                    .output();
+            }
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
