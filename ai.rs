@@ -24,6 +24,21 @@ pub struct Settings {
     pub theme: Option<bool>,
 }
 impl Settings {
+    pub fn model_path(&self) -> Option<PathBuf> {
+        self.model_for_data(&crate::project_file::data_dir())
+    }
+    fn model_for_data(&self, data: &Path) -> Option<PathBuf> {
+        self.model
+            .as_ref()
+            .filter(|path| validate_model(path).is_ok())
+            .cloned()
+            .or_else(|| {
+                let path = data.join("models").join(MODEL_NAME);
+                (path.metadata().is_ok_and(|m| m.len() == MODEL_SIZE)
+                    && validate_model(&path).is_ok())
+                .then_some(path)
+            })
+    }
     pub fn load() -> Self {
         std::fs::read(crate::project_file::data_dir().join("settings.json"))
             .ok()
@@ -38,6 +53,16 @@ impl Settings {
         file.persist(folder.join("settings.json"))?;
         Ok(())
     }
+}
+
+pub fn validate_model(path: &Path) -> Result<()> {
+    let mut header = [0; 4];
+    fs::File::open(path)?.read_exact(&mut header)?;
+    ensure!(
+        &header == b"GGUF",
+        "Выберите целый файл модели в формате GGUF"
+    );
+    Ok(())
 }
 
 pub fn download(dest: &Path, progress: &Path) -> Result<()> {
@@ -208,9 +233,7 @@ fn request(port: u16, project: &Project, prompt: &str, previous: Option<&str>) -
 
 pub fn plan(model: &Path, p: &Project, prompt: &str, progress: &Path) -> Result<Plan> {
     let runtime = runtime()?;
-    let mut magic = [0; 4];
-    fs::File::open(model)?.read_exact(&mut magic)?;
-    ensure!(&magic == b"GGUF", "Выберите модель в формате GGUF");
+    validate_model(model)?;
     let socket = TcpListener::bind("127.0.0.1:0")?;
     let port = socket.local_addr()?.port();
     drop(socket);
@@ -270,7 +293,10 @@ pub fn plan(model: &Path, p: &Project, prompt: &str, progress: &Path) -> Result<
             Ok(mut plan) => {
                 normalize_geometry_arguments(p, prompt, &mut plan);
                 match crate::worker::preview(p.clone(), &plan.commands, progress) {
-                    Ok(_) => return Ok(plan),
+                    Ok(result) => {
+                        place_new_at_mark(p, &result.project, prompt, &mut plan);
+                        return Ok(plan);
+                    }
                     Err(e) => error = Some(format!("{e:#}")),
                 }
             }
@@ -281,6 +307,61 @@ pub fn plan(model: &Path, p: &Project, prompt: &str, progress: &Path) -> Result<
         "Не удалось составить рабочий план: {}",
         error.unwrap_or_default()
     )
+}
+
+fn at_mark(text: &str) -> bool {
+    [
+        "здесь",
+        "сюда",
+        "в этой точке",
+        "в отмеченной точке",
+        "на отметк",
+    ]
+    .iter()
+    .any(|cue| text.contains(cue))
+}
+
+fn mentions_hole(text: &str) -> bool {
+    text.contains("отверст") || text.contains("дыр")
+}
+
+fn place_new_at_mark(original: &Project, result: &Project, prompt: &str, plan: &mut Plan) {
+    let text = prompt.to_lowercase();
+    let Some(mark) = original.bed_target.filter(|_| at_mark(&text)) else {
+        return;
+    };
+    if plan.commands.iter().any(|c| {
+        matches!(
+            c.name.as_str(),
+            "place_at_target" | "set_position" | "move_part"
+        )
+    }) {
+        return;
+    }
+    let mut created = result
+        .parts
+        .iter()
+        .filter(|p| p.id > original.next_id)
+        .peekable();
+    let Some(base) = created.peek() else {
+        return;
+    };
+    let (lo, hi) = base.mesh.bounds();
+    let dx = mark[0] - base.pos[0] - (lo[0] + hi[0]) * 0.5;
+    let dy = mark[1] - base.pos[1] - (lo[1] + hi[1]) * 0.5;
+    let dz = -base.pos[2] - lo[2];
+    let index = plan
+        .commands
+        .iter()
+        .position(|c| commands::effect(&c.name).is_ok_and(|e| e == Effect::File))
+        .unwrap_or(plan.commands.len());
+    plan.commands.splice(
+        index..index,
+        created.map(|p| Call {
+            name: "move_part".into(),
+            args: json!({"id":p.id,"dx":dx,"dy":dy,"dz":dz}),
+        }),
+    );
 }
 
 fn well_specified_tool(project: &Project, prompt: &str) -> Option<&'static str> {
@@ -299,10 +380,16 @@ fn well_specified_tool(project: &Project, prompt: &str) -> Option<&'static str> 
     {
         return Some("make_enclosure");
     }
+    if (text.contains("бокс") || text.contains("параллелепипед"))
+        && text.contains("созда")
+        && text.matches(['×', 'х', 'x']).count() >= 2
+    {
+        return Some("create_box");
+    }
     if project.face.is_some()
-        && text.contains("отверст")
-        && text.contains("диаметр")
-        && (text.contains("здесь") || text.contains("выбранн"))
+        && mentions_hole(&text)
+        && (text.contains("диаметр") || text.contains('ø'))
+        && (at_mark(&text) || text.contains("выбранн"))
     {
         return Some("drill");
     }
@@ -328,10 +415,13 @@ fn direct_operation_hint(project: &Project, prompt: &str) -> String {
     {
         return "Для создания корпуса с отдельной крышкой используй make_enclosure, аргументы w,d,h,wall,gap. Не используй create_box для этой задачи.".into();
     }
-    if text.contains("отверст") {
+    if mentions_hole(&text) {
         if let Some(face) = project.face {
             return format!("Выбрана точка на детали #{}. Для сверления в этой точке в команде drill используй id={}, diameter в мм и depth=null для сквозного отверстия.", face.id, face.id);
         }
+    }
+    if project.bed_target.is_some() && at_mark(&text) {
+        return "На сетке отмечена точка bed_target. Для существующей детали можно выбрать place_at_target. Новая деталь будет совмещена с отметкой при предпросмотре.".into();
     }
     if text.contains("стен") && !text.contains("крышк") {
         if let Some(part) = project
@@ -374,12 +464,13 @@ fn normalize_geometry_arguments(project: &Project, prompt: &str, plan: &mut Plan
                 }
             }
         }
-        if call.name == "drill" && text.contains("сквозн") && text.contains("отверст")
-        {
+        if call.name == "drill" && mentions_hole(&text) {
             if let Some(args) = call.args.as_object_mut() {
-                args.insert("depth".into(), Value::Null);
+                if text.contains("сквозн") {
+                    args.insert("depth".into(), Value::Null);
+                }
                 if let Some(face) = project.face {
-                    if text.contains("здесь") || text.contains("выбранн") {
+                    if at_mark(&text) || text.contains("выбранн") {
                         args.remove("point");
                         args.remove("inward");
                         args.insert("id".into(), json!(face.id));

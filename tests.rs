@@ -7,6 +7,45 @@ fn run(p: &mut Project, name: &str, args: Value) -> Result<String> {
 }
 
 #[test]
+fn floor_target_and_axis_moves_keep_the_model_above_grid() -> Result<()> {
+    let mut p = Project::default();
+    run(&mut p, "create_box", json!({"w":20,"d":10,"h":8}))?;
+    run(&mut p, "set_position", json!({"id":1,"x":5,"y":6,"z":12}))?;
+    run(&mut p, "drop_to_bed", json!({"id":1}))?;
+    assert_eq!(p.part(1)?.pos, [5., 6., 0.]);
+    run(&mut p, "move_part", json!({"id":1,"dz":-25}))?;
+    assert_eq!(p.part(1)?.pos, [5., 6., 0.]);
+    run(&mut p, "set_bed_target", json!({"point":[25,35,0]}))?;
+    run(&mut p, "place_at_target", json!({"id":1}))?;
+    assert_eq!(p.part(1)?.pos, [15., 30., 0.]);
+    assert_eq!(p.inspect()["bed_target"], json!([25., 35., 0.]));
+    Ok(())
+}
+
+#[test]
+fn camera_stops_at_grid_and_reset_restores_default_view() -> Result<()> {
+    let mut p = Project::default();
+    run(&mut p, "create_box", json!({"w":20,"d":10,"h":8}))?;
+    let mut camera = Camera::default();
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(700., 500.));
+    let yaw = camera.yaw;
+    camera.orbit(egui::vec2(15., 500.));
+    assert!(camera.yaw > yaw);
+    assert_eq!(camera.pitch, 0.);
+    camera.pan(rect, egui::vec2(20., -1000.));
+    assert!(camera.center[2] >= 0.);
+    camera.reset(&p);
+    assert_eq!(camera.center, [10., 5., 4.]);
+    assert_eq!(camera.pitch, Camera::default().pitch);
+    let handles = scene::handles(&camera, rect, p.part(1)?, [0.; 3]);
+    assert_eq!(handles.len(), 6);
+    for handle in handles {
+        assert!(handle.pixels_per_mm.length_sq() > 0.);
+    }
+    Ok(())
+}
+
+#[test]
 fn assembly_import_hide_move_and_export() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let mut doc = Project::default();
@@ -225,5 +264,10 @@ fn local_model_plans_enclosure_wall_and_hole() -> Result<()> {
     let p = infer(&p, "Сделай сквозное отверстие диаметром 5 мм здесь.")?;
     assert_eq!(p.part(1)?.holes[0].diameter, 5.);
     assert_eq!(p.part(1)?.holes[0].point, [10., 10., 10.]);
+    let mut p = p;
+    run(&mut p, "set_bed_target", json!({"point":[35,45,0]}))?;
+    let p = infer(&p, "Создай здесь бокс 20 × 10 × 8 мм.")?;
+    assert_eq!(p.part(2)?.mesh.size(), [20., 10., 8.]);
+    assert_eq!(p.part(2)?.pos, [25., 40., 0.]);
     Ok(())
 }

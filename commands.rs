@@ -16,6 +16,7 @@ pub struct Project {
     pub groups: Vec<Group>,
     pub selection: Vec<u32>,
     pub face: Option<Face>,
+    pub bed_target: Option<V3>,
     pub next_id: u32,
 }
 
@@ -161,10 +162,11 @@ impl Project {
             let p = self.part(f.id).ok()?;
             let tri = p.mesh.tris.get(f.triangle)?;
             Some(
-                json!({"id":f.id,"triangle":f.triangle,"local_point":f.point,"normal":normal(tri)}),
+                json!({"id":f.id,"triangle":f.triangle,"local_point":f.point,
+                       "world_point":crate::scene::add(f.point,p.pos),"normal":normal(tri)}),
             )
         });
-        json!({"parts":parts,"groups":self.groups,"selection":self.selection,"face":face})
+        json!({"parts":parts,"groups":self.groups,"selection":self.selection,"face":face,"bed_target":self.bed_target})
     }
 }
 
@@ -270,6 +272,7 @@ args!(FaceArgs {
     point: V3
 });
 args!(Points { a: V3, b: V3 });
+args!(Target { point: Option<V3> });
 args!(Import {path:PathBuf,scale:Option<f32>});
 args!(Export {path:PathBuf,ids:Option<Vec<u32>>,format:Option<String>,separate:Option<bool>});
 
@@ -297,8 +300,15 @@ pub fn registry() -> Vec<Command> {
             let part = p.part(a.id)?;
             ensure!(part.visible && a.triangle < part.mesh.tris.len() && a.point.iter().all(|x| x.is_finite()), "Грань недоступна");
             p.select(vec![a.id])?;
+            p.bed_target = None;
             p.face = Some(Face {id:a.id,triangle:a.triangle,point:a.point});
             Ok("Грань выбрана".into())
+        }),
+        cmd!("set_bed_target","Отметить мировую точку на столе Z=0; null очищает отметку",Selection,Target,p,a,{
+            ensure!(a.point.is_none_or(|pt|pt[2]==0. && pt.iter().all(|v|v.is_finite() && v.abs()<=1e8)), "Некорректная точка стола");
+            p.bed_target=a.point;
+            p.face=None;
+            Ok("Точка стола обновлена".into())
         }),
         cmd!("create_box","Создать параллелепипед в миллиметрах",Edit,Dimensions,p,a,{
             positive(&[a.w,a.d,a.h])?;
@@ -353,11 +363,14 @@ pub fn registry() -> Vec<Command> {
             let part=p.edit(a.id)?;
             let delta=[a.dx.unwrap_or_default(),a.dy.unwrap_or_default(),a.dz.unwrap_or_default()];
             part.pos=std::array::from_fn(|i|part.pos[i]+delta[i]);
+            if delta[2]!=0. {part.pos[2]=part.pos[2].max(-part.mesh.bounds().0[2]);}
             Ok(format!("Положение #{}: {:?} мм",a.id,part.pos))
         }, |id|json!({"id":id,"dx":10})),
         cmd!("set_position","Задать точное положение детали в мм",Edit,Position,p,a,{
-            p.edit(a.id)?.pos=[a.x,a.y,a.z];
-            Ok(format!("Положение #{}: {}, {}, {} мм",a.id,a.x,a.y,a.z))
+            let part=p.edit(a.id)?;
+            let z=if a.z==part.pos[2] {a.z} else {a.z.max(-part.mesh.bounds().0[2])};
+            part.pos=[a.x,a.y,z];
+            Ok(format!("Положение #{}: {}, {}, {} мм",a.id,a.x,a.y,z))
         }),
         cmd!("set_visible","Показать или скрыть деталь",Edit,Visible,p,a,{
             p.get(a.id)?.visible=a.visible;
@@ -420,6 +433,13 @@ pub fn registry() -> Vec<Command> {
             part.pos[2] = -part.mesh.bounds().0[2];
             Ok("Деталь уложена на стол".into())
         }, |id|json!({"id":id})),
+        cmd!("place_at_target","Поставить деталь нижней стороной на отмеченную точку стола, совместив с ней центр основания",Edit,Id,p,a,{
+            let target=p.bed_target.context("Сначала отметьте точку на сетке")?;
+            let part=p.edit(a.id)?;
+            let (lo,hi)=part.mesh.bounds();
+            part.pos=[target[0]-(lo[0]+hi[0])*0.5,target[1]-(lo[1]+hi[1])*0.5,-lo[2]];
+            Ok(format!("Деталь #{} поставлена в отмеченную точку",a.id))
+        }),
         cmd!("isolate","Показать только выбранные детали",Edit,Ids,p,a,{
             ensure!(!a.ids.is_empty(),"Выберите детали");
             for id in &a.ids { p.part(*id)?; }

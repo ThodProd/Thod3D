@@ -1,7 +1,7 @@
 use crate::{
     commands::{Face, Project},
     geometry::{cross, dot},
-    model::{normal, V3},
+    model::{normal, Part, V3},
     theme::Theme,
 };
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Stroke, Vec2};
@@ -34,6 +34,18 @@ fn scale(v: V3, f: f32) -> V3 {
     v.map(|n| n * f)
 }
 impl Camera {
+    pub fn reset(&mut self, project: &Project) {
+        *self = Self::default();
+        self.frame(project, false);
+    }
+    pub fn orbit(&mut self, delta: Vec2) {
+        self.yaw = (self.yaw + delta.x * 0.008).rem_euclid(std::f32::consts::TAU);
+        self.pitch = (self.pitch + delta.y * 0.008).clamp(-std::f32::consts::FRAC_PI_2, 0.);
+    }
+    pub fn pan(&mut self, rect: Rect, delta: Vec2) {
+        self.center = sub(self.center, self.drag(rect, delta));
+        self.center[2] = self.center[2].max(0.);
+    }
     fn axes(&self) -> (V3, V3, V3) {
         let (sy, cy) = self.yaw.sin_cos();
         let (sp, cp) = self.pitch.sin_cos();
@@ -46,7 +58,7 @@ impl Camera {
     fn focal(&self, rect: Rect) -> f32 {
         rect.height().min(rect.width()).max(1.) * 1.25
     }
-    fn project(&self, rect: Rect, p: V3) -> (Pos2, f32) {
+    pub fn project(&self, rect: Rect, p: V3) -> (Pos2, f32) {
         let (right, up, forward) = self.axes();
         let rel = sub(p, self.center);
         let depth = self.distance + dot(rel, forward);
@@ -72,6 +84,14 @@ impl Camera {
             (eye, add(forward, offset))
         }
     }
+    pub fn bed_point(&self, rect: Rect, mouse: Pos2) -> Option<V3> {
+        let (eye, ray) = self.ray(rect, mouse);
+        if ray[2].abs() < 1e-6 {
+            return None;
+        }
+        let t = -eye[2] / ray[2];
+        (t > 0.).then(|| [eye[0] + ray[0] * t, eye[1] + ray[1] * t, 0.])
+    }
     pub fn drag(&self, rect: Rect, delta: Vec2) -> V3 {
         let (right, up, _) = self.axes();
         scale(
@@ -93,6 +113,7 @@ impl Camera {
         }
         if lower[0].is_finite() {
             self.center = scale(add(lower, upper), 0.5);
+            self.center[2] = self.center[2].max(0.);
             let span = sub(upper, lower);
             self.distance = (dot(span, span).sqrt() * 1.8).max(1.);
         }
@@ -133,6 +154,77 @@ pub fn pick(camera: &Camera, rect: Rect, mouse: Pos2, project: &Project) -> Opti
     hit
 }
 
+pub struct Handle {
+    pub axis: usize,
+    pub side: i32,
+    pub start: Pos2,
+    pub end: Pos2,
+    pub pixels_per_mm: Vec2,
+}
+
+pub fn handles(camera: &Camera, rect: Rect, part: &Part, offset: V3) -> Vec<Handle> {
+    let (lo, hi) = part.mesh.bounds();
+    let center = scale(add(lo, hi), 0.5);
+    let world = add(part.pos, offset);
+    let probe = (camera.distance * 0.03).max(0.001);
+    let mut handles = Vec::new();
+    for axis in 0..3 {
+        for side in [-1, 1] {
+            let mut origin = add(center, world);
+            origin[axis] = world[axis] + if side > 0 { hi[axis] } else { lo[axis] };
+            let mut tip = origin;
+            tip[axis] += probe * side as f32;
+            let (start, depth) = camera.project(rect, origin);
+            let (end, end_depth) = camera.project(rect, tip);
+            let displacement = end - start;
+            if depth <= 0.01 || end_depth <= 0.01 || displacement.length() < 1.2 {
+                continue;
+            }
+            handles.push(Handle {
+                axis,
+                side,
+                start,
+                end: start + displacement.normalized() * 32.,
+                pixels_per_mm: displacement / (probe * side as f32),
+            });
+        }
+    }
+    handles
+}
+
+pub fn hole_guide(
+    painter: &egui::Painter,
+    camera: &Camera,
+    rect: Rect,
+    part: &Part,
+    face: Face,
+    diameter: f32,
+    color: Color32,
+) {
+    let Some(tri) = part.mesh.tris.get(face.triangle) else {
+        return;
+    };
+    let n = normal(tri);
+    let seed = if n[2].abs() > 0.9 {
+        [1., 0., 0.]
+    } else {
+        [0., 0., 1.]
+    };
+    let Ok(u) = crate::geometry::unit(cross(seed, n)) else {
+        return;
+    };
+    let v = cross(n, u);
+    let center = add(face.point, part.pos);
+    let ring = (0..=48)
+        .map(|i| {
+            let (sin, cos) = (i as f32 * std::f32::consts::TAU / 48.).sin_cos();
+            let offset = scale(add(scale(u, cos), scale(v, sin)), diameter * 0.5);
+            camera.project(rect, add(center, offset)).0
+        })
+        .collect();
+    painter.add(egui::Shape::line(ring, Stroke::new(2.0_f32, color)));
+}
+
 pub fn draw(
     painter: &egui::Painter,
     rect: Rect,
@@ -165,7 +257,12 @@ pub fn draw(
             if a.1 > 0.01 && b.1 > 0.01 {
                 painter.line_segment(
                     [a.0, b.0],
-                    Stroke::new(if i % 5 == 0 { 1. } else { 0.55_f32 }, theme.border),
+                    Stroke::new(
+                        if i % 5 == 0 { 0.85 } else { 0.50_f32 },
+                        theme
+                            .border
+                            .gamma_multiply(if i % 5 == 0 { 0.55 } else { 0.32 }),
+                    ),
                 );
             }
         }
@@ -228,6 +325,20 @@ pub fn draw(
                 painter.circle_filled(px, 4., Color32::from_rgb(245, 182, 78));
                 painter.circle_stroke(px, 6., Stroke::new(1.0_f32, theme.text));
             }
+        }
+    }
+    if let Some(point) = project.bed_target {
+        let (center, depth) = camera.project(rect, point);
+        if depth > 0.01 {
+            painter.circle_stroke(center, 8., Stroke::new(1.5_f32, theme.accent));
+            painter.line_segment(
+                [center - egui::vec2(11., 0.), center + egui::vec2(11., 0.)],
+                Stroke::new(1.5_f32, theme.accent),
+            );
+            painter.line_segment(
+                [center - egui::vec2(0., 11.), center + egui::vec2(0., 11.)],
+                Stroke::new(1.5_f32, theme.accent),
+            );
         }
     }
     if let Some(p) = project

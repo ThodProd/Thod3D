@@ -7,6 +7,7 @@ pub enum Icon {
     Pointer,
     Move,
     Face,
+    Hole,
     Measure,
     Undo,
     Redo,
@@ -111,6 +112,12 @@ fn paint_icon(painter: &egui::Painter, center: Pos2, icon: Icon, color: Color32)
                 [8., -4.],
             ]);
             line(&[[0., 0.], [0., 9.]]);
+        }
+        Icon::Hole => {
+            rect([-8., -8.], [8., 8.], 3.);
+            painter.circle_stroke(center, 4., stroke);
+            line(&[[0., -9.], [0., -5.]]);
+            line(&[[0., 5.], [0., 9.]]);
         }
         Icon::Measure => {
             line(&[[-9., 3.], [3., -9.], [9., -3.], [-3., 9.], [-9., 3.]]);
