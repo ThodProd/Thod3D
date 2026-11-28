@@ -19,6 +19,7 @@ let db, stream, sending = false, auto = false, busy = false
 let saved = {}, rejected = 0, finished = false, lastPixels, lastTime = 0
 let initialYaw, yaw, retries = 0
 let rendered = ""
+let processingClip = false, cancelClip = false
 
 function status(message) { el("feedback").textContent = message }
 function mode() { return el("mode").value }
@@ -26,11 +27,19 @@ function refreshGuide() { el("guide").textContent = presets[mode()][0] }
 function update() {
   const sent = Object.keys(saved).length
   el("counts").textContent = `На ПК: ${sent} · В очереди: ${queue.size} · Пропущено: ${rejected}. Ориентир: ${presets[mode()][1]} кадров.`
-  el("finish").disabled = sent < 12 || queue.size > 0 || sending || finished
+  el("finish").disabled = sent < 12 || queue.size > 0 || sending || finished || processingClip
   el("finish").hidden = finished
   el("resume").hidden = !finished
-  el("shot").disabled = !stream || busy || finished
-  el("auto").disabled = !stream || finished
+  el("shot").disabled = !stream || busy || finished || processingClip
+  el("auto").disabled = !stream || finished || processingClip
+  el("enable").disabled = finished || processingClip
+  el("enable").hidden = !autoAvailable || Boolean(stream)
+  el("auto").hidden = !stream
+  el("stop-camera").hidden = !stream
+  el("clip-progress").hidden = !processingClip
+  for (const id of ["record-video", "choose-video", "photos", "gallery", "mode", "quality"]) {
+    el(id).disabled = processingClip || finished
+  }
   el("auto").setAttribute("aria-pressed", String(auto))
   el("auto").textContent = auto ? "Пауза автосъёмки" : "Автосъёмка"
   for (let i = 0; i < 12; i++) el("angles").children[i].classList.toggle("hit", sectors.has(i))
@@ -103,15 +112,19 @@ function persist(row, remove = false) {
     tx.oncomplete = tx.onabort = tx.onerror = () => resolve()
   })
 }
-async function store(blob) {
-  if (queue.size >= 26) return status("Очередь заполнена. Дождитесь передачи кадров.")
+async function store(blob, scanMode = mode()) {
+  if (queue.size >= 26) {
+    status("Очередь заполнена. Дождитесь передачи кадров.")
+    return false
+  }
   const nonce = Array.from(crypto.getRandomValues(new Uint8Array(6)), b => b.toString(16).padStart(2, "0")).join("")
   const id = Date.now().toString(36) + "-" + nonce
-  const row = { id, key: location.pathname + id, session: location.pathname, blob, mode: mode() }
+  const row = { id, key: location.pathname + id, session: location.pathname, blob, mode: scanMode }
   queue.set(id, row)
   await persist(row)
   update()
   flush()
+  return true
 }
 async function flush() {
   if (sending || finished || !queue.size) return
@@ -154,6 +167,7 @@ function orientation(event) {
 }
 async function camera() {
   try {
+    if (stream || finished || processingClip) return
     if (typeof DeviceOrientationEvent !== "undefined" && typeof DeviceOrientationEvent.requestPermission === "function") {
       DeviceOrientationEvent.requestPermission().catch(() => {})
     }
@@ -164,12 +178,26 @@ async function camera() {
     await video.play()
     const settings = stream.getVideoTracks()[0].getSettings()
     el("camera-note").textContent = `${settings.width || video.videoWidth} × ${settings.height || video.videoHeight} · Задняя камера`
-    el("enable").hidden = true
+    lastPixels = undefined
+    lastTime = 0
+    auto = true
+    status("Автосъёмка началась. Медленно двигайтесь вокруг объекта.")
     update()
-  } catch (err) { status("Камера недоступна. Можно снимать системной камерой или выбрать фото. " + err.message) }
+  } catch (err) {
+    stopCamera()
+    status("Не удалось открыть живую камеру. Запишите одно видео или выберите его из галереи.")
+  }
 }
-function measure() {
-  work.drawImage(video, 0, 0, 80, 60)
+function stopCamera() {
+  stream?.getTracks().forEach(track => track.stop())
+  stream = undefined
+  auto = false
+  video.srcObject = null
+  video.hidden = true
+  update()
+}
+function measure(source, previous) {
+  work.drawImage(source, 0, 0, 80, 60)
   const rgba = work.getImageData(0, 0, 80, 60).data
   const pixels = new Float32Array(4800)
   let brightness = 0, change = 0, sharp = 0
@@ -178,7 +206,7 @@ function measure() {
     const y = 0.21 * rgba[k] + 0.72 * rgba[k + 1] + 0.07 * rgba[k + 2]
     pixels[i] = y
     brightness += y
-    if (lastPixels) change += Math.abs(y - lastPixels[i])
+    if (previous) change += Math.abs(y - previous[i])
   }
   for (let y = 1; y < 59; y++) for (let x = 1; x < 79; x++) {
     const i = y * 80 + x
@@ -186,13 +214,20 @@ function measure() {
   }
   return { pixels, brightness: brightness / 4800, change: change / 4800, sharp: sharp / 4524 }
 }
+function frameBlob(source, resolution) {
+  const size = Math.min(1, resolution / Math.max(source.videoWidth, source.videoHeight))
+  capture.width = Math.round(source.videoWidth * size)
+  capture.height = Math.round(source.videoHeight * size)
+  capture.getContext("2d").drawImage(source, 0, 0, capture.width, capture.height)
+  return new Promise(resolve => capture.toBlob(resolve, "image/jpeg", 0.94))
+}
 async function shoot(automatic) {
-  if (busy || !stream || finished || video.readyState < 2 || queue.size >= 26) return
-  const result = measure()
+  if (busy || !stream || finished || processingClip || video.readyState < 2 || queue.size >= 26) return
+  const result = measure(video, lastPixels)
   const feedback = result.brightness < 32 ? "Добавьте рассеянный свет."
     : result.sharp < 42 ? "Кадр размыт. Остановите телефон на секунду."
     : lastPixels && result.change < 3.3 ? "Сместите телефон к следующему ракурсу."
-    : lastPixels && result.change > 38 ? "Поверните медленнее и оставьте часть прошлого ракурса."
+    : lastPixels && result.change > 38 && performance.now() - lastTime < 2600 ? "Поверните медленнее и оставьте часть прошлого ракурса."
     : null
   if (automatic && feedback) {
     status(feedback)
@@ -204,13 +239,107 @@ async function shoot(automatic) {
     lastPixels = result.pixels
     lastTime = performance.now()
     if (Number.isFinite(yaw)) sectors.add(Math.floor(yaw / 30))
-    const size = Math.min(1, +el("quality").value / Math.max(video.videoWidth, video.videoHeight))
-    capture.width = Math.round(video.videoWidth * size)
-    capture.height = Math.round(video.videoHeight * size)
-    capture.getContext("2d").drawImage(video, 0, 0, capture.width, capture.height)
-    const blob = await new Promise(resolve => capture.toBlob(resolve, "image/jpeg", 0.94))
+    const blob = await frameBlob(video, +el("quality").value)
     if (blob) { await store(blob); status(feedback || "Кадр принят. Переместитесь немного в сторону.") }
   } finally { busy = false; update() }
+}
+function waitForVideo(source, name, start) {
+  return new Promise((resolve, reject) => {
+    const clear = () => {
+      clearTimeout(timeout)
+      source.removeEventListener(name, success)
+      source.removeEventListener("error", failed)
+    }
+    const success = () => { clear(); resolve() }
+    const failed = () => {
+      clear()
+      reject(new Error("Телефон не смог прочитать этот видеофайл. Попробуйте другое видео, например MP4."))
+    }
+    const timeout = setTimeout(failed, 12000)
+    source.addEventListener(name, success, { once: true })
+    source.addEventListener("error", failed, { once: true })
+    start()
+  })
+}
+async function seek(source, time) {
+  if (source.readyState >= 2 && Math.abs(source.currentTime - time) < 0.002) return
+  await waitForVideo(source, "seeked", () => { source.currentTime = time })
+}
+async function useVideo(file) {
+  if (!file || processingClip || busy || finished) return
+  if (file.size > 512 * 1024 * 1024) {
+    status("Выберите видео до 512 МиБ. Обычно достаточно 25–45 секунд.")
+    return
+  }
+  stopCamera()
+  processingClip = true
+  cancelClip = false
+  el("clip-bar").value = 0
+  update()
+  const source = document.createElement("video")
+  source.hidden = true
+  source.muted = true
+  source.playsInline = true
+  source.preload = "auto"
+  document.body.append(source)
+  const url = URL.createObjectURL(file)
+  let selected = 0, skipped = 0, previous
+  try {
+    status("Читается видео…")
+    await waitForVideo(source, "loadedmetadata", () => { source.src = url })
+    const duration = source.duration
+    if (!Number.isFinite(duration) || duration < 3 || duration > 180 || source.videoWidth < 128 || source.videoHeight < 128) {
+      throw new Error("Нужно видео длительностью от 3 секунд до 3 минут.")
+    }
+    const scanMode = mode()
+    const resolution = +el("quality").value
+    const samples = Math.min(presets[scanMode][1], Math.max(12, Math.floor(duration / 0.63)))
+    const segment = duration / samples
+    for (let i = 0; i < samples && !cancelClip; i++) {
+      let best
+      for (const offset of [0.25, 0.55, 0.8]) {
+        if (cancelClip) break
+        const time = (i + offset) * segment
+        await seek(source, time)
+        const frame = measure(source, previous)
+        if (frame.brightness < 24 || frame.sharp < 32 || (previous && frame.change < 2.3)) continue
+        // Prefer neighboring viewpoints and choose the sharpest sample in each short interval.
+        const score = frame.sharp / (1 + Math.max(frame.change - 28, 0) / 26)
+        if (!best || score > best.score) best = { time, score, pixels: frame.pixels }
+      }
+      if (cancelClip) break
+      if (best) {
+        while (queue.size >= 10 && !cancelClip) {
+          status("Передача кадров на компьютер…")
+          await new Promise(resolve => setTimeout(resolve, 300))
+        }
+        if (cancelClip) break
+        await seek(source, best.time)
+        const frame = await frameBlob(source, resolution)
+        if (frame && await store(frame, scanMode)) {
+          selected++
+          previous = best.pixels
+        }
+      } else {
+        skipped++
+        rejected++
+      }
+      el("clip-bar").value = (i + 1) / samples
+      status(`Выбрано ${selected} кадров из видео · пропущено ${skipped} участков.`)
+    }
+    const count = selected ? `Выбрано ${selected} кадров из видео.` : "В видео не найдено подходящих кадров."
+    if (cancelClip) status(`Выбор остановлен. ${count}`)
+    else if (selected < 12) status(`${count} Можно добавить ещё одно видео с плавным движением и хорошим освещением.`)
+    else status(`${count} По окончании передачи нажмите «Завершить съёмку».`)
+  } catch (error) { status(error.message) }
+  finally {
+    source.removeAttribute("src")
+    source.load()
+    source.remove()
+    URL.revokeObjectURL(url)
+    processingClip = false
+    update()
+  }
 }
 async function addFiles(files) {
   for (const file of files) {
@@ -225,14 +354,15 @@ async function addFiles(files) {
 }
 const autoAvailable = typeof navigator.mediaDevices?.getUserMedia === "function"
 if (!autoAvailable) {
-  el("enable").hidden = true
-  el("camera-note").textContent = "Для автосъёмки с видеопотоком нужно доверенное HTTPS-подключение. Здесь доступна ручная съёмка системной камерой."
+  el("camera-note").textContent = "Запишите один проход вокруг объекта. Страница сама выберет кадры. Живая камера прямо на странице доступна по доверенному HTTPS."
+} else {
+  el("record").classList.remove("primary")
 }
 const canvas = document.createElement("canvas")
 const gl = canvas.getContext("webgl2")
 el("capabilities").textContent = [
   /iPhone|iPad|iPod/.test(navigator.userAgent) ? "iPhone / iPad" : /Android/.test(navigator.userAgent) ? "Android" : navigator.platform,
-  autoAvailable ? "Доступен запрос камеры" : "Ручная съёмка",
+  autoAvailable ? "Доступна живая камера" : "Выбор кадров из видео",
   gl ? "WebGL 2" : "WebGL 2 недоступен",
   navigator.gpu ? "WebGPU доступен" : "WebGPU недоступен",
   navigator.xr ? "WebXR доступен" : "WebXR недоступен",
@@ -241,18 +371,18 @@ el("capabilities").textContent = [
 for (let i = 0; i < 12; i++) el("angles").append(document.createElement("span"))
 el("mode").onchange = () => { refreshGuide(); update() }
 el("enable").onclick = camera
+el("stop-camera").onclick = stopCamera
 el("auto").onclick = () => { auto = !auto; update(); status(auto ? "Медленно двигайтесь вокруг объекта." : "Автосъёмка на паузе.") }
 el("shot").onclick = () => shoot(false)
+el("cancel-clip").onclick = () => { cancelClip = true }
+for (const id of ["record-video", "choose-video"]) {
+  el(id).onchange = async event => { await useVideo(event.target.files[0]); event.target.value = "" }
+}
 for (const id of ["photos", "gallery"]) el(id).onchange = async event => { await addFiles(event.target.files); event.target.value = "" }
 el("finish").onclick = async () => {
   try {
     setState(await request("finish", { method: "POST" }))
-    stream?.getTracks().forEach(track => track.stop())
-    stream = undefined
-    video.hidden = true
-    el("enable").hidden = !autoAvailable
-    auto = false
-    update()
+    stopCamera()
     status("Кадры на компьютере. Можно начать реконструкцию в редакторе.")
   }
   catch (err) { status(err.message) }
@@ -263,7 +393,8 @@ el("resume").onclick = async () => {
 }
 window.addEventListener("deviceorientation", orientation)
 window.addEventListener("online", connect)
-setInterval(() => { if (auto && performance.now() - lastTime > 850) shoot(true) }, 400)
+setInterval(() => { if (auto && performance.now() - lastTime > 640) shoot(true) }, 300)
 setInterval(connect, 8000)
 refreshGuide()
+update()
 openQueue().then(connect)
