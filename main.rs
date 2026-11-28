@@ -3,14 +3,18 @@
 mod ai;
 mod chrome;
 mod commands;
+mod cut_tool;
 mod export3mf;
 mod geometry;
 mod gpu;
 mod import;
 mod intersection;
+mod live_edit;
 mod model;
+mod model_catalog;
 mod project_file;
 mod scene;
+mod surface;
 #[cfg(test)]
 mod tests;
 mod theme;
@@ -128,27 +132,7 @@ struct Tool {
 struct PositionInput {
     id: u32,
     position: V3,
-    values: [String; 3],
-}
-
-struct HoleInput {
-    diameter: f32,
-    depth: f32,
-    through: bool,
-    width: f32,
-    height: f32,
-}
-
-impl Default for HoleInput {
-    fn default() -> Self {
-        Self {
-            diameter: 5.,
-            depth: 3.,
-            through: true,
-            width: 20.,
-            height: 10.,
-        }
-    }
+    values: V3,
 }
 
 struct AxisDrag {
@@ -158,6 +142,7 @@ struct AxisDrag {
 
 struct App {
     project: Project,
+    welcome: bool,
     history: Vec<Project>,
     redo: Vec<Project>,
     path: Option<PathBuf>,
@@ -188,27 +173,36 @@ struct App {
     queued_files: VecDeque<Call>,
     plan_text: Option<String>,
     export: Option<(Call, String)>,
-    import: Option<(PathBuf, f32)>,
+    import: Option<(PathBuf, f32, bool)>,
     file_info: bool,
     tool: Option<Tool>,
     moving: Option<(u32, V3)>,
     axis_drag: Option<AxisDrag>,
     position_input: Option<PositionInput>,
     hole_mode: bool,
-    hole_input: HoleInput,
+    cut: cut_tool::CutTool,
+    live_edit: live_edit::LiveEdit,
     face_mode: bool,
     measure_mode: bool,
-    measure_start: Option<V3>,
+    measure_start: Option<commands::MeasureAnchor>,
     snap: f32,
     fit_preview: bool,
     size_input: Option<PositionInput>,
     size_lock: bool,
+    show_history: bool,
+    model_filter: String,
+    models_installed_only: bool,
+    model_removal: Option<(PathBuf, String)>,
+    surface: Option<surface::Patch>,
+    knife: Option<surface::Knife>,
+    context_face: Option<commands::Face>,
 }
 
 impl App {
     fn new() -> Self {
         Self {
             project: Project::default(),
+            welcome: true,
             history: Vec::new(),
             redo: Vec::new(),
             path: None,
@@ -246,7 +240,8 @@ impl App {
             axis_drag: None,
             position_input: None,
             hole_mode: false,
-            hole_input: HoleInput::default(),
+            cut: cut_tool::CutTool::default(),
+            live_edit: live_edit::LiveEdit::default(),
             face_mode: false,
             measure_mode: false,
             measure_start: None,
@@ -254,6 +249,13 @@ impl App {
             fit_preview: false,
             size_input: None,
             size_lock: true,
+            show_history: false,
+            model_filter: String::new(),
+            models_installed_only: false,
+            model_removal: None,
+            surface: None,
+            knife: None,
+            context_face: None,
         }
     }
 
@@ -272,6 +274,8 @@ impl App {
         self.project.selection.first().copied()
     }
     fn replace(&mut self, p: Project) {
+        self.live_edit.invalidate();
+        self.knife = None;
         self.history.push(std::mem::replace(&mut self.project, p));
         if self.history.len() > 40 {
             self.history.remove(0);
@@ -280,12 +284,16 @@ impl App {
         self.dirty = true;
     }
     fn undo(&mut self) {
+        self.live_edit.invalidate();
+        self.knife = None;
         if let Some(p) = self.history.pop() {
             self.redo.push(std::mem::replace(&mut self.project, p));
             self.dirty = true;
         }
     }
     fn redo(&mut self) {
+        self.live_edit.invalidate();
+        self.knife = None;
         if let Some(p) = self.redo.pop() {
             self.history.push(std::mem::replace(&mut self.project, p));
             self.dirty = true;
@@ -336,7 +344,7 @@ impl App {
         {
             self.decide(Decision::Open(path));
         } else {
-            self.import = Some((path, 1.));
+            self.import = Some((path, 1., false));
         }
     }
     fn decide(&mut self, decision: Decision) {
@@ -353,6 +361,8 @@ impl App {
                 self.clear();
                 self.project = Project::default();
                 self.path = None;
+                self.camera = Camera::default();
+                self.welcome = false;
                 self.set_status("Новый проект");
             }
             Decision::Close => {
@@ -361,10 +371,19 @@ impl App {
         }
     }
     fn clear(&mut self) {
+        self.live_edit.invalidate();
+        self.knife = None;
         self.history.clear();
         self.redo.clear();
         self.dirty = false;
         self.autosave = None;
+        self.hole_mode = false;
+        self.cut.placement = None;
+        self.face_mode = false;
+        self.measure_mode = false;
+        self.measure_start = None;
+        self.moving = None;
+        self.axis_drag = None;
         if !self.recovery {
             let _ = std::fs::remove_file(Self::recovery_path());
         }
@@ -388,15 +407,13 @@ impl App {
         });
         if let Some(path) = path {
             let path = with_extension(path, "thod3d");
-            let call = command("save_project", json!({"path":path}));
             self.start(
-                Job::File {
+                Job::Save {
                     project: self.project.clone(),
-                    call,
+                    path,
                 },
                 JobMode::Save,
             );
-            self.path = Some(path);
         }
     }
     fn ask(&mut self) {
@@ -486,12 +503,15 @@ impl App {
                                     preview,
                                     plan: None,
                                 });
-                                self.fit_preview = true;
+                                self.fit_preview = !self.hole_mode;
                             } else {
                                 let empty = self.project.parts.is_empty();
                                 self.accept_preview(preview);
                                 if empty {
                                     self.camera.frame(&self.project, false);
+                                }
+                                if !self.project.parts.is_empty() {
+                                    self.welcome = false;
                                 }
                             }
                         }
@@ -513,6 +533,10 @@ impl App {
                             self.clear();
                             self.project = project;
                             self.path = (mode != JobMode::Recover).then_some(path);
+                            self.welcome = false;
+                            if let Some(path) = self.path.clone() {
+                                self.remember_file(path, commands::bounds_of(&self.project.parts));
+                            }
                             self.dirty = mode == JobMode::Recover;
                             self.recovery = false;
                             self.camera.frame(&self.project, false);
@@ -527,16 +551,29 @@ impl App {
                             self.settings_changed();
                             self.set_status("Локальная модель готова");
                         }
-                        Ok(Some(Ok(Output::Note(note)))) => {
-                            if mode == JobMode::Save {
-                                self.dirty = false;
-                                self.autosave = None;
-                                if !self.recovery {
-                                    let _ = std::fs::remove_file(Self::recovery_path());
-                                }
+                        Ok(Some(Ok(Output::Saved(path)))) => {
+                            self.remember_file(
+                                path.clone(),
+                                commands::bounds_of(&self.project.parts),
+                            );
+                            self.path = Some(path);
+                            self.dirty = false;
+                            self.autosave = None;
+                            if !self.recovery {
+                                let _ = std::fs::remove_file(Self::recovery_path());
                             }
-                            self.set_status(note);
+                            self.set_status("Проект сохранён");
                         }
+                        Ok(Some(Ok(Output::Imported(preview, path)))) => {
+                            let bounds = commands::bounds_of(
+                                &preview.project.parts[self.project.parts.len()..],
+                            );
+                            self.accept_preview(preview);
+                            self.welcome = false;
+                            self.camera.frame(&self.project, true);
+                            self.remember_file(path, bounds);
+                        }
+                        Ok(Some(Ok(Output::Note(note)))) => self.set_status(note),
                         Ok(Some(Ok(Output::ExportCheck(call, mut notes)))) => {
                             if !call.args["separate"].as_bool().unwrap_or_default()
                                 && call.args["path"]
@@ -584,7 +621,29 @@ impl App {
         }
         ctx.request_repaint_after(Duration::from_secs(1));
     }
-    fn format_export(&mut self, format: &str, separate: bool, selection: bool) {
+    fn remember_file(&mut self, path: PathBuf, bounds: Option<(V3, V3)>) {
+        self.settings
+            .recent_projects
+            .retain(|item| item.path != path);
+        self.settings.recent_projects.insert(
+            0,
+            ai::RecentFile {
+                size: bounds.map(|(lo, hi)| scene::sub(hi, lo)),
+                modified: path.metadata().ok().and_then(|m| m.modified().ok()),
+                path,
+            },
+        );
+        self.settings.recent_projects.truncate(8);
+        self.settings_changed();
+    }
+
+    fn format_export(
+        &mut self,
+        format: &str,
+        separate: bool,
+        selection: bool,
+        units: commands::Units,
+    ) {
         let call = if separate {
             rfd::FileDialog::new().pick_folder()
         } else {
@@ -612,7 +671,7 @@ impl App {
                     project: self.project.clone(),
                     call: command(
                         "export",
-                        json!({"path":path,"ids":ids,"format":format,"separate":separate}),
+                        json!({"path":path,"ids":ids,"format":format,"separate":separate,"units":units}),
                     ),
                 },
                 JobMode::Edit,
@@ -624,7 +683,10 @@ impl App {
             let mut args = spec
                 .defaults
                 .map_or_else(|| json!({}), |defaults| defaults(self.first()));
-            if matches!(name, "merge_bodies" | "subtract_bodies") {
+            if matches!(
+                name,
+                "merge_bodies" | "subtract_bodies" | "intersect_bodies"
+            ) {
                 args["tool"] = json!(self.project.selection.get(1));
             }
             if let Some(part) = self.first().and_then(|id| self.project.part(id).ok()) {
@@ -764,38 +826,76 @@ impl App {
                             } else {
                                 "Все видимые детали".into()
                             });
-                            for (format, label) in [("stl", "STL"), ("3mf", "3MF")] {
-                                if ui.button(format!("Один {label}")).clicked() {
-                                    self.format_export(format, false, selection);
-                                    ui.close_menu();
-                                }
-                                if ui.button(format!("По деталям · {label}")).clicked() {
-                                    self.format_export(format, true, selection);
-                                    ui.close_menu();
-                                }
+                            for (format, label) in [("stl", "STL"), ("obj", "OBJ"), ("3mf", "3MF")]
+                            {
+                                ui.menu_button(label, |ui| {
+                                    for separate in [false, true] {
+                                        ui.menu_button(
+                                            if separate {
+                                                "По деталям"
+                                            } else {
+                                                "Один файл"
+                                            },
+                                            |ui| {
+                                                for units in [
+                                                    commands::Units::Mm,
+                                                    commands::Units::Cm,
+                                                    commands::Units::Inch,
+                                                ] {
+                                                    if ui.button(units.label()).clicked() {
+                                                        self.format_export(
+                                                            format, separate, selection, units,
+                                                        );
+                                                        ui.close_menu();
+                                                    }
+                                                }
+                                            },
+                                        );
+                                    }
+                                });
                             }
                         });
                     });
                 });
-                ui.add_enabled_ui(
-                    enabled && (!self.project.parts.is_empty() || self.path.is_some()),
-                    |ui| {
-                        let save = ui
-                            .button("Сохранить")
-                            .on_hover_text("Ctrl+S · сохранить, Ctrl+Shift+S · сохранить как");
-                        if save.clicked() {
-                            self.save(false);
+                ui.add_enabled_ui(enabled && !self.welcome, |ui| {
+                    let save = ui
+                        .button("Сохранить")
+                        .on_hover_text("Ctrl+S · сохранить, Ctrl+Shift+S · сохранить как");
+                    if save.clicked() {
+                        self.save(false);
+                    }
+                    save.context_menu(|ui| {
+                        if ui.button("Сохранить как…").clicked() {
+                            self.save(true);
+                            ui.close_menu();
                         }
-                        save.context_menu(|ui| {
-                            if ui.button("Сохранить как…").clicked() {
-                                self.save(true);
-                                ui.close_menu();
-                            }
-                        });
-                    },
-                );
+                    });
+                });
                 ui.menu_button("Вид", |ui| {
+                    if ui.button("История операций").clicked() {
+                        self.show_history = true;
+                        ui.close_menu();
+                    }
+                    if ui
+                        .add_enabled(
+                            enabled && !self.project.measurements.is_empty(),
+                            egui::Button::new("Снять измерения"),
+                        )
+                        .clicked()
+                    {
+                        self.run(command("clear_measurements", json!({})));
+                        ui.close_menu();
+                    }
                     ui.checkbox(&mut self.camera.ortho, "Ортографический вид");
+                    if ui
+                        .checkbox(
+                            &mut self.settings.invert_orbit_y,
+                            "Инверсия вертикального вращения",
+                        )
+                        .changed()
+                    {
+                        self.settings_changed();
+                    }
                     ui.add(
                         egui::DragValue::new(&mut self.snap)
                             .range(0.0..=1000.)
@@ -822,6 +922,25 @@ impl App {
                             ui.close_menu();
                         }
                     }
+                });
+                ui.add_enabled_ui(enabled, |ui| {
+                    ui.menu_button(self.project.units.label(), |ui| {
+                        for units in [
+                            commands::Units::Mm,
+                            commands::Units::Cm,
+                            commands::Units::Inch,
+                        ] {
+                            if ui
+                                .selectable_label(self.project.units == units, units.label())
+                                .clicked()
+                            {
+                                if self.project.units != units {
+                                    self.run(command("set_units", json!({"units":units})));
+                                }
+                                ui.close_menu();
+                            }
+                        }
+                    });
                 });
             });
         });
@@ -1051,6 +1170,32 @@ impl App {
                     ui.label("Блок.");
                 }
             });
+            if snapshot.selection.contains(&p.id) && !p.holes.is_empty() {
+                ui.indent(("layers", p.id), |ui| {
+                    ui.collapsing(
+                        format!("Слои вырезов · {}", p.holes.len()),
+                        |ui| {
+                            for (index, cut) in p.holes.iter().enumerate() {
+                                let mut enabled = cut.enabled;
+                                ui.add_enabled_ui(!p.locked, |ui| {
+                                    if ui
+                                        .checkbox(&mut enabled, format!("Вырез {}", index + 1))
+                                        .changed()
+                                    {
+                                        self.preview(
+                                            vec![command(
+                                                "set_cut_layer",
+                                                json!({"id":p.id,"index":index,"enabled":enabled}),
+                                            )],
+                                            false,
+                                        );
+                                    }
+                                });
+                            }
+                        },
+                    );
+                });
+            }
         }
     }
     fn drop_target(&mut self, hit: &egui::Response, group: Option<u32>) {
@@ -1083,264 +1228,429 @@ impl App {
             .show(ui, |ui| self.tree_items(ui, &snapshot, None));
     }
     fn start_hole(&mut self) {
+        self.live_edit.invalidate();
+        self.knife = None;
         self.hole_mode = true;
         self.face_mode = false;
         self.move_mode = false;
         self.measure_mode = false;
-        self.properties = true;
-        self.chat_open = false;
-        self.narrow_tree = false;
+        self.cut.placement = self.project.face.and_then(|face| {
+            cut_tool::Placement::new(self.project.part(face.id).ok()?, face.triangle, face.point)
+        });
         if self.project.face.is_none() {
             self.set_status("Щёлкните по детали в том месте, где нужно отверстие");
         }
     }
 
     fn position_fields(&mut self, ui: &mut egui::Ui, id: u32, pos: V3) {
-        if self
-            .position_input
-            .as_ref()
-            .is_none_or(|field| field.id != id || field.position != pos)
-        {
-            self.position_input = Some(PositionInput {
-                id,
-                position: pos,
-                values: pos.map(|v| v.to_string()),
-            });
-        }
-        let field = self.position_input.as_mut().expect("position initialized");
-        ui.label("Положение, мм");
-        let mut commit = false;
-        egui::Grid::new("position-fields")
-            .spacing([8., 6.])
-            .show(ui, |ui| {
-                for (axis, value) in ["X", "Y", "Z"].into_iter().zip(&mut field.values) {
-                    let label = ui.label(axis);
-                    let input = ui
-                        .add(egui::TextEdit::singleline(value).desired_width(116.))
-                        .labelled_by(label.id);
-                    if input.lost_focus()
-                        || input.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                    {
-                        commit = true;
-                    }
-                    if input.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                        commit = false;
-                    }
-                    ui.end_row();
-                }
-            });
-        if commit && field.values != pos.map(|v| v.to_string()) {
-            match field
-                .values
-                .iter()
-                .map(|text| text.trim().replace(',', ".").parse::<f32>())
-                .collect::<Result<Vec<_>, _>>()
-            {
-                Ok(values) if values.iter().all(|x| x.is_finite() && x.abs() <= 1e8) => {
-                    self.position_input = None;
-                    self.run(command(
-                        "set_position",
-                        json!({"id":id,"x":values[0],"y":values[1],"z":values[2]}),
-                    ));
-                }
-                _ => {
-                    self.position_input = None;
-                    self.set_status("Введите координаты числом в миллиметрах");
-                }
-            }
+        let units = self.project.units;
+        if let Some([x, y, z]) = vector_fields(
+            ui,
+            "Положение",
+            ["X", "Y", "Z"],
+            &mut self.position_input,
+            id,
+            pos,
+            units,
+            -1e8..=1e8,
+        ) {
+            self.run(command("set_position", json!({"id":id,"x":x,"y":y,"z":z})));
         }
     }
 
     fn size_fields(&mut self, ui: &mut egui::Ui, id: u32, size: V3) {
-        let shown = size.map(|v| format!("{v:.2}"));
-        if self
-            .size_input
-            .as_ref()
-            .is_none_or(|field| field.id != id || field.position != size)
-        {
-            self.size_input = Some(PositionInput {
-                id,
-                position: size,
-                values: shown.clone(),
-            });
-        }
-        let field = self.size_input.as_mut().expect("size initialized");
-        ui.add_space(4.);
-        ui.label("Размер, мм");
-        let mut commit = false;
-        egui::Grid::new("size-fields")
-            .spacing([8., 6.])
-            .show(ui, |ui| {
-                for (name, value) in ["X · ширина", "Y · глубина", "Z · высота"]
-                    .into_iter()
-                    .zip(&mut field.values)
-                {
-                    let label = ui.label(name);
-                    let input = ui
-                        .add(egui::TextEdit::singleline(value).desired_width(96.))
-                        .labelled_by(label.id);
-                    if input.lost_focus()
-                        || input.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                    {
-                        commit = true;
-                    }
-                    if input.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                        commit = false;
-                    }
-                    ui.end_row();
-                }
-            });
-        let texts = field.values.clone();
+        let units = self.project.units;
+        let values = vector_fields(
+            ui,
+            "Габариты",
+            ["X", "Y", "Z"],
+            &mut self.size_input,
+            id,
+            size,
+            units,
+            0.0001..=1e6,
+        );
         ui.checkbox(&mut self.size_lock, "Сохранять пропорции");
-        if commit && texts != shown {
-            let parsed = texts
-                .iter()
-                .map(|text| text.trim().replace(',', ".").parse::<f32>())
-                .collect::<Result<Vec<_>, _>>();
-            self.size_input = None;
-            match parsed {
-                Ok(values) if values.iter().all(|x| x.is_finite() && *x > 0. && *x <= 1e6) => {
-                    let mut args = json!({"id": id, "proportional": self.size_lock});
-                    for (k, key) in ["w", "d", "h"].into_iter().enumerate() {
-                        if texts[k] != shown[k] {
-                            args[key] = json!(values[k]);
-                        }
-                    }
-                    self.run(command("resize_part", args));
+        if let Some(values) = values {
+            let mut args = json!({"id": id, "proportional": self.size_lock});
+            for (i, key) in ["w", "d", "h"].into_iter().enumerate() {
+                if values[i] != size[i] {
+                    args[key] = json!(values[i]);
                 }
-                _ => self.set_status("Введите размеры положительным числом в миллиметрах"),
             }
+            self.preview(vec![command("resize_part", args)], false);
         }
     }
 
     fn hole_panel(&mut self, ui: &mut egui::Ui, palette: Theme, enabled: bool) {
-        ui.label(RichText::new("Отверстие и вырез").strong().size(17.));
-        let face = self.project.face;
-        let editable = face.is_some_and(|f| {
-            self.project
-                .part(f.id)
-                .is_ok_and(|p| !p.locked && p.visible)
-        });
-        if face.is_none() {
-            ui.label("1. Наведите на деталь — кольцо покажет будущее отверстие.");
-            ui.label("2. Щёлкните, чтобы отметить центр.");
-        } else if !editable {
-            ui.label("Выберите видимую разблокированную деталь.");
-        } else {
-            ui.label("✚ Центр отмечен. Выберите размер и нажмите «Просверлить».");
-        }
+        use cut_tool::{Depth, Shape};
+        ui.heading("Вырез");
         ui.add_enabled_ui(enabled, |ui| {
-            ui.label("Стандартные диаметры под винт");
             ui.horizontal_wrapped(|ui| {
-                for (label, d) in [
-                    ("M3", 3.4_f32),
-                    ("M4", 4.5),
-                    ("M5", 5.5),
-                    ("M6", 6.6),
-                    ("Ø8", 8.),
-                    ("Ø10", 10.),
-                    ("Ø12", 12.),
+                for shape in [
+                    Shape::Circle,
+                    Shape::Ellipse,
+                    Shape::Square,
+                    Shape::Rectangle,
+                    Shape::Rounded,
+                    Shape::Polygon,
                 ] {
-                    if ui
-                        .small_button(label)
-                        .on_hover_text(format!("Диаметр {d} мм"))
-                        .clicked()
+                    if cut_tool::shape_tile(
+                        ui,
+                        shape,
+                        self.cut.shape == shape,
+                        palette,
+                        format_cut_shape(shape),
+                    )
+                    .clicked()
                     {
-                        self.hole_input.diameter = d;
+                        self.cut.shape = shape;
                     }
                 }
             });
-            ui.horizontal(|ui| {
-                ui.label("Диаметр");
-                ui.add(
-                    egui::DragValue::new(&mut self.hole_input.diameter)
-                        .range(0.1..=100000.)
-                        .speed(0.2)
-                        .suffix(" мм"),
-                );
-            });
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.hole_input.through, true, "Сквозное");
-                ui.selectable_value(&mut self.hole_input.through, false, "Глухое");
-            });
-            if !self.hole_input.through {
-                ui.horizontal(|ui| {
-                    ui.label("Глубина");
-                    ui.add(
-                        egui::DragValue::new(&mut self.hole_input.depth)
-                            .range(0.1..=100000.)
-                            .speed(0.2)
-                            .suffix(" мм"),
-                    );
+            let units = self.project.units;
+            if self.cut.shape == Shape::Polygon {
+                ui.collapsing("Вершины профиля", |ui| {
+                    let mut remove = None;
+                    let can_remove = self.cut.contour.len() > 3;
+                    for (index, vertex) in self.cut.contour.iter_mut().enumerate() {
+                        ui.push_id(index, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                for (coord, label) in vertex.iter_mut().zip(["U", "V"]) {
+                                    ui.push_id(label, |ui| {
+                                        length_field(ui, label, coord, units, -1e6..=1e6)
+                                    });
+                                }
+                                if ui
+                                    .add_enabled(can_remove, egui::Button::new("×"))
+                                    .on_hover_text("Убрать вершину")
+                                    .clicked()
+                                {
+                                    remove = Some(index);
+                                }
+                            })
+                        });
+                    }
+                    if let Some(index) = remove {
+                        self.cut.contour.remove(index);
+                    }
+                    if ui
+                        .add_enabled(
+                            self.cut.contour.len() < 1024,
+                            egui::Button::new("+ Вершина"),
+                        )
+                        .clicked()
+                    {
+                        self.cut.contour.push([0., 0.]);
+                    }
                 });
+            } else {
+                let [mut w, mut h] = self.cut.sizes();
+                let title = match self.cut.shape {
+                    Shape::Circle => "Диаметр",
+                    Shape::Square => "Сторона",
+                    _ => "Ширина",
+                };
+                if length_field(ui, title, &mut w, units, 0.01..=1e6) {
+                    self.cut.set_size(0, w);
+                }
+                if !matches!(self.cut.shape, Shape::Circle | Shape::Square) {
+                    if length_field(ui, "Высота", &mut h, units, 0.01..=1e6) {
+                        self.cut.set_size(1, h);
+                    }
+                    ui.checkbox(&mut self.cut.proportional, "Сохранять пропорции");
+                }
+                if self.cut.shape == Shape::Rounded {
+                    let max = self.cut.width.min(self.cut.height) * 0.5;
+                    length_field(ui, "Радиус углов", &mut self.cut.radius, units, 0. ..=max);
+                }
             }
-            let depth = (!self.hole_input.through).then_some(self.hole_input.depth);
-            let apply = ui
-                .add_enabled(editable, chrome::primary("Просверлить", palette))
-                .on_hover_text("Сразу сделать отверстие. Отменить можно через Ctrl+Z")
-                .clicked();
-            let want_preview = ui
-                .add_enabled(editable, egui::Button::new("Предпросмотр"))
-                .clicked();
-            if let Some(face) = face.filter(|_| apply || want_preview) {
-                let call = command(
-                    "drill",
-                    json!({"id":face.id,"diameter":self.hole_input.diameter,"depth":depth}),
+            cut_tool::profile_diagram(ui, &self.cut, palette, units);
+            ui.horizontal(|ui| {
+                ui.label("Угол");
+                ui.add(
+                    egui::DragValue::new(&mut self.cut.angle)
+                        .speed(0.5)
+                        .suffix("°"),
                 );
-                if apply {
-                    self.run(call);
+            });
+            egui::ComboBox::from_id_salt("cut-depth")
+                .selected_text(format_cut_depth(self.cut.depth))
+                .show_ui(ui, |ui| {
+                    for depth in [
+                        Depth::Through,
+                        Depth::Blind,
+                        Depth::Next,
+                        Depth::Opposite,
+                        Depth::Center,
+                    ] {
+                        ui.selectable_value(&mut self.cut.depth, depth, format_cut_depth(depth));
+                    }
+                });
+            if matches!(self.cut.depth, Depth::Blind | Depth::Center) {
+                let (label, minimum) = if self.cut.depth == Depth::Blind {
+                    ("Глубина", 0.01)
                 } else {
-                    self.preview(vec![call], true);
-                }
+                    ("Смещение от центра вдоль оси", -1e6)
+                };
+                length_field(ui, label, &mut self.cut.distance, units, minimum..=1e6);
             }
-            ui.separator();
-            ui.label(RichText::new("Прямоугольный вырез").strong());
-            ui.horizontal(|ui| {
-                ui.label("Ширина");
-                ui.add(
-                    egui::DragValue::new(&mut self.hole_input.width)
-                        .range(0.1..=100000.)
-                        .speed(0.2)
-                        .suffix(" мм"),
-                );
-            });
-            ui.horizontal(|ui| {
-                ui.label("Высота");
-                ui.add(
-                    egui::DragValue::new(&mut self.hole_input.height)
-                        .range(0.1..=100000.)
-                        .speed(0.2)
-                        .suffix(" мм"),
-                );
-            });
-            ui.label(
-                RichText::new("Глубина берётся из настроек выше (сквозной или глухой).")
-                    .color(palette.muted),
-            );
-            if ui
-                .add_enabled(editable, egui::Button::new("Вырезать прямоугольник"))
-                .clicked()
-            {
-                if let Some(face) = face {
-                    self.run(command(
-                        "cut_pocket",
-                        json!({"id":face.id,"width":self.hole_input.width,
-                               "height":self.hole_input.height,"depth":depth}),
-                    ));
+            let through = self.cut.depth == Depth::Through;
+            let resolved = self
+                .project
+                .face
+                .and_then(|face| self.project.part(face.id).ok())
+                .zip(self.cut.placement)
+                .and_then(|(part, place)| {
+                    let (_, span) =
+                        geometry::cut_range(&part.mesh, place.point, place.inward, None).ok()?;
+                    let depth = self.cut.cut_depth(part, place).ok().flatten()?;
+                    Some((depth, span))
+                });
+            let (readout, fraction) = if through {
+                ("Сквозь деталь".into(), 1.)
+            } else if let Some((depth, span)) = resolved {
+                (
+                    format!("{:.3} {} внутрь", depth / units.mm(), units.label()),
+                    depth / span.max(0.01),
+                )
+            } else {
+                ("Глубина внутрь детали".into(), 0.5)
+            };
+            cut_tool::section_diagram(ui, palette, &readout, fraction, 0., through, false);
+            ui.collapsing("Привязка и симметрия", |ui| {
+                if length_field(ui, "Шаг сетки", &mut self.cut.snap_step, units, 0. ..=1e4)
+                {
+                    self.cut.snap_active = false;
                 }
+                if self.cut.snap_step > 0. {
+                    ui.add(
+                        egui::DragValue::new(&mut self.cut.snap_radius)
+                            .range(1. ..=60.)
+                            .prefix("Радиус ")
+                            .suffix(" px"),
+                    );
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Зеркало");
+                    ui.selectable_value(&mut self.cut.mirror_axis, None, "Нет");
+                    for (axis, label) in ["X", "Y", "Z"].into_iter().enumerate() {
+                        ui.selectable_value(&mut self.cut.mirror_axis, Some(axis), label);
+                    }
+                });
+            });
+            let face = self.project.face;
+            let part = face
+                .and_then(|face| self.project.part(face.id).ok())
+                .filter(|p| p.visible && !p.locked);
+            let mut placement = self.cut.placement;
+            if let Some((part, place)) = part.zip(placement.as_mut()) {
+                ui.collapsing("Точное положение", |ui| {
+                    for (i, label) in ["X", "Y", "Z"].into_iter().enumerate() {
+                        let mut world = place.point[i] + part.pos[i];
+                        if length_field(ui, label, &mut world, units, -1e7..=1e7) {
+                            place.point[i] = world - part.pos[i];
+                        }
+                    }
+                });
+                if ui.button("Центрировать по грани").clicked() {
+                    if let Some(patch) = surface::patch(part, face.unwrap().triangle) {
+                        place.point = patch.center;
+                    }
+                }
+            } else {
+                ui.label("Щёлкните по поверхности разблокированной детали.");
             }
-            ui.add_space(4.);
-            if ui.button("Закрыть инструмент").clicked() {
-                self.hole_mode = false;
+            self.cut.placement = placement;
+            let can_apply = part.is_some() && placement.is_some();
+            ui.checkbox(&mut self.live_edit.visible, "Живой предпросмотр");
+            ui.horizontal_wrapped(|ui| {
+                let apply = ui
+                    .add_enabled(can_apply, chrome::primary("Применить", palette))
+                    .clicked();
+                let enter = !ui.ctx().wants_keyboard_input()
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if apply || can_apply && enter {
+                    self.live_edit.commit = true;
+                    ui.ctx().request_repaint();
+                }
+                if ui.button("↺").on_hover_text("Сбросить параметры").clicked() {
+                    self.cut.reset_parameters();
+                }
+                if ui.button("Отменить").clicked() {
+                    self.hole_mode = false;
+                    self.cut.placement = None;
+                    self.live_edit.invalidate();
+                }
+            });
+            if self.live_edit.calculating() {
+                ui.spinner().on_hover_text("Пересчёт сетки");
+            }
+            if let Some(err) = &self.live_edit.error {
+                ui.colored_label(ui.visuals().error_fg_color, err);
             }
         });
-        ui.separator();
+    }
+
+    fn cut_calls(&self) -> anyhow::Result<Vec<Call>> {
+        let face = self
+            .project
+            .face
+            .ok_or_else(|| anyhow::anyhow!("Выберите грань"))?;
+        let part = self.project.part(face.id)?;
+        anyhow::ensure!(
+            part.visible && !part.locked,
+            "Выберите видимую разблокированную деталь"
+        );
+        let place = self
+            .cut
+            .placement
+            .ok_or_else(|| anyhow::anyhow!("Укажите центр выреза"))?;
+        let make_call =
+            |place: cut_tool::Placement, cut: geometry::ProfileCut| -> anyhow::Result<Call> {
+                Ok(command(
+                    "cut_profile",
+                    json!({
+                        "id":part.id,"point":place.point,"inward":place.inward,
+                        "depth":self.cut.cut_depth(part, place)?,"cut":cut
+                    }),
+                ))
+            };
+        let mut calls = vec![make_call(place, self.cut.profile()?)?];
+        if let Some(axis) = self.cut.mirror_axis {
+            let (mirror, profile) = self.cut.mirrored(part, place, axis)?;
+            let separation = geometry::cross(scene::sub(mirror.point, place.point), place.inward);
+            let same_bore = self.cut.shape == cut_tool::Shape::Circle
+                && self.cut.depth == cut_tool::Depth::Through
+                && geometry::dot(mirror.inward, place.inward).abs() > 0.9999
+                && geometry::dot(separation, separation) <= 1e-6;
+            if !same_bore {
+                calls.push(make_call(mirror, profile)?);
+            }
+        }
+        Ok(calls)
+    }
+
+    fn begin_separation(&mut self, face: commands::Face) {
+        let Some((part, place)) = self
+            .project
+            .part(face.id)
+            .ok()
+            .filter(|part| part.visible && !part.locked)
+            .and_then(|part| {
+                cut_tool::Placement::new(part, face.triangle, face.point).map(|place| (part, place))
+            })
+        else {
+            return;
+        };
+        let center = surface::patch(part, face.triangle).map_or(face.point, |patch| patch.center);
+        let depth = geometry::cut_range(&part.mesh, center, place.inward, None)
+            .map_or(3., |(_, end)| (end * 0.20).clamp(0.001, 3.));
+        self.live_edit.invalidate();
+        self.hole_mode = false;
+        self.move_mode = false;
+        self.measure_mode = false;
+        self.face_mode = false;
+        self.knife = Some(surface::Knife {
+            face,
+            center,
+            inward: place.inward,
+            depth,
+            angle: 0.,
+            azimuth: 0.,
+        });
+        self.run(command(
+            "select_face",
+            json!({"id":face.id,"triangle":face.triangle,"point":face.point}),
+        ));
+    }
+
+    fn knife_panel(&mut self, ui: &mut egui::Ui, palette: Theme, enabled: bool) {
+        ui.heading("Отделить сторону");
+        let Some(knife) = &mut self.knife else {
+            return;
+        };
+        ui.add_enabled_ui(enabled, |ui| {
+            ui.horizontal(|ui| {
+                if ui.selectable_label(knife.angle == 0., "Прямой").clicked() {
+                    knife.angle = 0.;
+                }
+                if ui
+                    .selectable_label(knife.angle != 0., "Под углом")
+                    .clicked()
+                    && knife.angle == 0.
+                {
+                    knife.angle = 30.;
+                }
+            });
+            let units = self.project.units;
+            let reach = self
+                .project
+                .part(knife.face.id)
+                .ok()
+                .and_then(|part| {
+                    geometry::cut_range(&part.mesh, knife.center, knife.inward, None).ok()
+                })
+                .map_or(knife.depth * 2., |(_, end)| end);
+            cut_tool::section_diagram(
+                ui,
+                palette,
+                &format!(
+                    "{:.3} {}   ·   {:.0}°",
+                    knife.depth / units.mm(),
+                    units.label(),
+                    knife.angle
+                ),
+                knife.depth / reach.max(0.001),
+                if knife.angle == 0. {
+                    0.
+                } else {
+                    knife.angle / 5.
+                },
+                false,
+                true,
+            );
+            length_field(ui, "От поверхности", &mut knife.depth, units, 0.001..=1e6);
+            if knife.angle != 0. {
+                for (label, value, range) in [
+                    ("Наклон", &mut knife.angle, -85. ..=85.),
+                    ("Ориентация", &mut knife.azimuth, -180. ..=180.),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.label(label);
+                        ui.add(
+                            egui::DragValue::new(value)
+                                .range(range)
+                                .speed(0.4)
+                                .suffix("°"),
+                        );
+                    });
+                }
+            }
+            ui.checkbox(&mut self.live_edit.visible, "Живой предпросмотр");
+        });
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(enabled, chrome::primary("Применить", palette))
+                .clicked()
+            {
+                self.live_edit.commit = true;
+                ui.ctx().request_repaint();
+            }
+            if ui.button("Отменить").clicked() {
+                self.live_edit.invalidate();
+                self.knife = None;
+            }
+        });
+        if self.live_edit.calculating() {
+            ui.spinner().on_hover_text("Вычисляю разрез");
+        }
+        if let Some(err) = &self.live_edit.error {
+            ui.colored_label(ui.visuals().error_fg_color, err);
+        }
     }
 
     fn show_properties(&mut self, ui: &mut egui::Ui, palette: Theme, enabled: bool) {
-        if self.hole_mode {
-            self.hole_panel(ui, palette, enabled);
-        }
         let Some(id) = self.first() else {
             if !self.hole_mode {
                 ui.label("Выберите деталь на сцене или в дереве.");
@@ -1351,13 +1661,21 @@ impl App {
             return;
         };
         let [w, d, h] = p.mesh.size();
+        let units = self.project.units;
+        let [display_w, display_d, display_h] = [w, d, h].map(|value| value / units.mm());
         let pos = p.pos;
         let bottom = pos[2] + p.mesh.bounds().0[2];
         let body = matches!(p.kind, model::Kind::Body { .. });
-        let has_holes = !p.holes.is_empty();
+        let holes = p.holes.clone();
         let locked = p.locked;
         ui.label(RichText::new(&p.name).strong().size(17.));
-        ui.label(RichText::new(format!("{w:.2} × {d:.2} × {h:.2} мм")).color(palette.muted));
+        ui.label(
+            RichText::new(format!(
+                "{display_w:.3} × {display_d:.3} × {display_h:.3} {}",
+                units.label()
+            ))
+            .color(palette.muted),
+        );
         ui.add_enabled_ui(enabled && !locked, |ui| self.position_fields(ui, id, pos));
         ui.add_enabled_ui(enabled && !locked, |ui| self.size_fields(ui, id, [w, d, h]));
         if let Some(face) = self.project.face.filter(|face| face.id == id) {
@@ -1388,8 +1706,20 @@ impl App {
                 if body && ui.button("Толщина стенки").clicked() {
                     self.open_tool("set_wall", "Толщина стенки", true);
                 }
-                if has_holes && ui.button("Параметры отверстия").clicked() {
-                    self.open_tool("edit_hole", "Изменить отверстие", true);
+                if !holes.is_empty() {
+                    ui.collapsing("Отверстия и вырезы", |ui| {
+                        for (index, entry) in holes.iter().enumerate() {
+                            let title = if entry.profile.is_some() { "Вырез" } else { "Отверстие" };
+                            if ui.button(format!("{title} {}", index + 1)).clicked() {
+                                let (name, args) = if let Some(cut) = &entry.profile {
+                                    ("edit_profile_cut", json!({"id":id,"index":index,"depth":entry.depth,"cut":cut}))
+                                } else {
+                                    ("edit_hole", json!({"id":id,"index":index,"depth":entry.depth,"diameter":entry.diameter,"point":entry.point}))
+                                };
+                                self.tool = Some(Tool { name:name.into(), title:format!("{title} {}", index + 1), args, review:true });
+                            }
+                        }
+                    });
                 }
             });
             ui.menu_button("Ещё", |ui| {
@@ -1423,6 +1753,7 @@ impl App {
                         ("Разрезать плоскостью", "cut_by_plane"),
                         ("Объединить", "merge_bodies"),
                         ("Вычесть", "subtract_bodies"),
+                        ("Пересечь", "intersect_bodies"),
                         ("Исправить сетку", "repair_mesh"),
                     ] {
                         self.menu_tool(ui, title, name, true);
@@ -1431,6 +1762,95 @@ impl App {
             });
         });
     }
+    fn model_manager(&mut self, ui: &mut egui::Ui, ready: Option<&Path>) {
+        let data = project_file::data_dir();
+        ui.add(egui::TextEdit::singleline(&mut self.model_filter).hint_text("Поиск модели"));
+        ui.checkbox(&mut self.models_installed_only, "Только установленные");
+        ui.label("Локальный CPU · GGUF Q4_K_M · до 12 288 токенов");
+        let query = self.model_filter.to_lowercase();
+        let available_ram = model_catalog::available_ram();
+        for model in model_catalog::Model::ALL {
+            let spec = model.spec();
+            let installed = model.installed(&data);
+            if !spec.name.to_lowercase().contains(&query)
+                || (self.models_installed_only && installed.is_none())
+            {
+                continue;
+            }
+            let target = model.path(&data);
+            let partial_path = target.with_extension("gguf.part");
+            let downloaded = partial_path.metadata().map_or(0, |meta| meta.len());
+            let active = ready == Some(target.as_path());
+            ui.separator();
+            ui.label(
+                RichText::new(format!(
+                    "{}{}",
+                    spec.name,
+                    if active { " · активна" } else { "" }
+                ))
+                .strong(),
+            );
+            ui.label(format!(
+                "{:.2} ГБ · {}",
+                spec.bytes as f64 / 1e9,
+                spec.use_case
+            ));
+            if available_ram.is_some_and(|ram| ram < spec.bytes + 512 * 1024 * 1024) {
+                ui.label("Мало свободной оперативной памяти для запуска");
+            }
+            ui.horizontal_wrapped(|ui| {
+                if let Some(path) = installed.as_ref() {
+                    ui.label("Готова");
+                    if ui
+                        .add_enabled(!active, egui::Button::new("Выбрать"))
+                        .clicked()
+                    {
+                        self.settings.model = Some(path.clone());
+                        self.settings_changed();
+                    }
+                    if ui.button("Удалить").clicked() {
+                        self.model_removal = Some((target, spec.name.into()));
+                    }
+                } else if ui
+                    .button(if downloaded > 0 {
+                        "Продолжить"
+                    } else {
+                        "Скачать"
+                    })
+                    .clicked()
+                {
+                    self.start(Job::Download { model }, JobMode::Download);
+                }
+                if downloaded > 0 && ui.button("Удалить часть").clicked() {
+                    self.model_removal =
+                        Some((partial_path, format!("Часть загрузки {}", spec.name)));
+                }
+            });
+            if installed.is_none() && downloaded > 0 {
+                ui.add(
+                    egui::ProgressBar::new(
+                        (downloaded as f64 / spec.bytes as f64).clamp(0., 1.) as f32
+                    )
+                    .show_percentage(),
+                );
+            }
+        }
+        if ui.button("Подключить свой GGUF").clicked() {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("Локальная модель", &["gguf"])
+                .pick_file()
+            {
+                match ai::validate_model(&path) {
+                    Ok(()) => {
+                        self.settings.model = Some(path);
+                        self.settings_changed();
+                    }
+                    Err(err) => self.set_status(format!("Модель недоступна: {err:#}")),
+                }
+            }
+        }
+    }
+
     fn chat(&mut self, ui: &mut egui::Ui, palette: Theme) {
         ui.heading("Локальный ИИ");
         ui.add_enabled_ui(self.active.is_none() && self.review.is_none(), |ui| {
@@ -1443,47 +1863,18 @@ impl App {
             }
             let ready = self.settings.model_path();
             if let Some(path) = &ready {
-                ui.label(RichText::new("Модель готова · локально").strong())
+                let name = path
+                    .file_name()
+                    .unwrap_or(path.as_os_str())
+                    .to_string_lossy();
+                ui.label(RichText::new(format!("Активная модель · {name}")).strong())
                     .on_hover_text(path.display().to_string());
             } else {
-                ui.label("Для первого запуска нужна Qwen2.5.");
-                if ui
-                    .add(chrome::primary("Скачать модель · 1,12 ГБ", palette))
-                    .clicked()
-                {
-                    let target = project_file::data_dir().join("models").join(ai::MODEL_NAME);
-                    self.start(Job::Download { target }, JobMode::Download);
-                }
+                ui.label("Выберите локальную модель, чтобы включить ассистент.");
             }
-            ui.collapsing("Настройки модели", |ui| {
-                if ui
-                    .button(if ready.is_some() {
-                        "Заменить GGUF"
-                    } else {
-                        "Подключить свой GGUF"
-                    })
-                    .clicked()
-                {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("Локальная модель", &["gguf"])
-                        .pick_file()
-                    {
-                        match ai::validate_model(&path) {
-                            Ok(()) => {
-                                self.settings.model = Some(path);
-                                self.settings_changed();
-                            }
-                            Err(e) => {
-                                self.set_status(format!("Модель недоступна: {e:#}"));
-                            }
-                        }
-                    }
-                }
-                ui.hyperlink_to(
-                    "Страница модели",
-                    "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF",
-                );
-            });
+            egui::CollapsingHeader::new("Менеджер моделей")
+                .default_open(ready.is_none())
+                .show(ui, |ui| self.model_manager(ui, ready.as_deref()));
             ui.separator();
             if ui
                 .selectable_label(self.face_mode, "Указать место на сцене")
@@ -1573,87 +1964,6 @@ impl App {
         );
     }
     /// Плавающая панель над сценой: поворот, отражение и частые действия одним щелчком.
-    fn quick_bar(&mut self, ui: &mut egui::Ui, rect: egui::Rect, id: u32, palette: Theme) {
-        let mut call: Option<Call> = None;
-        egui::Area::new(egui::Id::new("quick-bar"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(rect.left_top() + egui::vec2(12., 12.))
-            .show(ui.ctx(), |ui| {
-                egui::Frame::none()
-                    .fill(palette.main)
-                    .rounding(10.)
-                    .stroke(egui::Stroke::new(1.0_f32, palette.border))
-                    .inner_margin(10.)
-                    .show(ui, |ui| {
-                        ui.collapsing(
-                            RichText::new("Быстрые действия").strong(),
-                            |ui| {
-                                egui::Grid::new("quick-grid").spacing([6., 6.]).show(ui, |ui| {
-                                ui.label("");
-                                ui.label(RichText::new("Повернуть").color(palette.muted));
-                                ui.label("");
-                                ui.label(RichText::new("Отразить").color(palette.muted));
-                                ui.end_row();
-                                for (axis, name, hint) in [
-                                    (0, "X", "вправо"),
-                                    (1, "Y", "вглубь"),
-                                    (2, "Z", "вверх"),
-                                ] {
-                                    ui.label(format!("{name} · {hint}"));
-                                    for degrees in [-90, 90] {
-                                        if ui
-                                            .button(format!("{degrees:+}°"))
-                                            .on_hover_text(format!(
-                                                "Повернуть вокруг оси {name} на {degrees}°"
-                                            ))
-                                            .clicked()
-                                        {
-                                            call = Some(command(
-                                                "rotate_part",
-                                                json!({"id":id,"axis":axis,"degrees":degrees}),
-                                            ));
-                                        }
-                                    }
-                                    if ui
-                                        .button(format!("Зеркало {name}"))
-                                        .on_hover_text(format!(
-                                            "Отразить деталь зеркально по оси {name}"
-                                        ))
-                                        .clicked()
-                                    {
-                                        call = Some(command(
-                                            "mirror_part",
-                                            json!({"id":id,"axis":axis}),
-                                        ));
-                                    }
-                                    ui.end_row();
-                                }
-                            });
-                                ui.add_space(4.);
-                                ui.horizontal(|ui| {
-                                    if ui
-                                        .button("На стол")
-                                        .on_hover_text("Опустить деталь на сетку (Z = 0)")
-                                        .clicked()
-                                    {
-                                        call = Some(command("drop_to_bed", json!({"id":id})));
-                                    }
-                                    if ui.button("Копия").clicked() {
-                                        call = Some(command("duplicate_part", json!({"id":id})));
-                                    }
-                                    if ui.button("Удалить").clicked() {
-                                        call = Some(command("delete_part", json!({"id":id})));
-                                    }
-                                });
-                            },
-                        );
-                    });
-            });
-        if let Some(call) = call {
-            self.run(call);
-        }
-    }
-
     fn viewport(&mut self, ui: &mut egui::Ui, palette: Theme, enabled: bool) {
         egui::Frame::none()
             .fill(palette.main)
@@ -1666,6 +1976,8 @@ impl App {
                                 ("Бокс", "create_box"),
                                 ("Цилиндр", "create_cylinder"),
                                 ("Сфера", "create_sphere"),
+                                ("Тор", "create_torus"),
+                                ("Призма", "create_prism"),
                                 ("Корпус и крышка", "make_enclosure"),
                                 ("Конус", "create_cone"),
                                 ("Труба", "create_tube"),
@@ -1674,6 +1986,22 @@ impl App {
                             ] {
                                 self.menu_tool(ui, label, name, false);
                             }
+                        });
+                        ui.add_enabled_ui(self.first().is_some(), |ui| {
+                            ui.menu_button("Зачистка", |ui| {
+                                if ui.button("Удалить объём по контуру").clicked()
+                                {
+                                    self.start_hole();
+                                    ui.close_menu();
+                                }
+                                self.menu_tool(ui, "Срезать по плоскости", "trim_by_plane", true);
+                                self.menu_tool(
+                                    ui,
+                                    "Удалить дефектные треугольники",
+                                    "repair_mesh",
+                                    true,
+                                );
+                            });
                         });
                     });
                     ui.separator();
@@ -1736,6 +2064,13 @@ impl App {
             self.camera.frame(preview.unwrap_or(&self.project), false);
         }
         let scene = preview.unwrap_or(&self.project);
+        let display = preview
+            .or_else(|| {
+                (self.hole_mode || self.knife.is_some())
+                    .then(|| self.live_edit.project())
+                    .flatten()
+            })
+            .unwrap_or(&self.project);
         let movement = ui.input(|i| i.pointer.delta());
         let modifiers = ui.input(|i| i.modifiers);
         let hand = ui.input(|i| i.key_down(egui::Key::Space));
@@ -1765,7 +2100,7 @@ impl App {
                     *delta = scene::add(*delta, self.camera.drag(rect, movement));
                 }
             } else {
-                self.camera.orbit(movement);
+                self.camera.orbit(movement, self.settings.invert_orbit_y);
             }
         }
         let mut final_drag = None;
@@ -1846,25 +2181,80 @@ impl App {
         let hit = response
             .hover_pos()
             .and_then(|point| scene::pick(&self.camera, rect, point, scene));
+        let mut separate = None;
+        if enabled && !hand {
+            if response.secondary_clicked() {
+                self.context_face = hit;
+            }
+            response.context_menu(|ui| {
+                let surface = self.context_face.filter(|face| {
+                    self.project
+                        .part(face.id)
+                        .is_ok_and(|part| part.visible && !part.locked)
+                });
+                if ui
+                    .add_enabled(surface.is_some(), egui::Button::new("Отделить сторону…"))
+                    .clicked()
+                {
+                    separate = surface;
+                    ui.close_menu();
+                }
+            });
+        }
+        let active_face = display.face.or_else(|| {
+            (std::ptr::eq(display, scene) && (self.hole_mode || self.face_mode))
+                .then_some(hit)
+                .flatten()
+        });
+        if let Some((part, face)) = active_face.and_then(|face| {
+            let part = display.part(face.id).ok()?;
+            (display.face.is_some() || part.mesh.tris.len() < 70_000).then_some((part, face))
+        }) {
+            if self.surface.as_ref().is_none_or(|patch| {
+                !std::sync::Arc::ptr_eq(&patch.mesh, &part.mesh)
+                    || patch.triangles.binary_search(&face.triangle).is_err()
+            }) {
+                self.surface = surface::patch(part, face.triangle);
+            }
+        }
+        let highlighted = active_face.and_then(|face| {
+            self.surface
+                .as_ref()
+                .filter(|patch| {
+                    display
+                        .part(face.id)
+                        .is_ok_and(|part| std::sync::Arc::ptr_eq(&patch.mesh, &part.mesh))
+                        && patch.triangles.binary_search(&face.triangle).is_ok()
+                })
+                .map(|patch| (face.id, patch.triangles.as_slice()))
+        });
         scene::draw(
             &painter,
             rect,
-            scene,
+            display,
             palette,
             &self.camera,
             hit,
             self.moving.map(|(id, v)| (id, snap(id, v))),
             self.renderer.as_ref(),
+            highlighted,
         );
+        if let Some(knife) = &self.knife {
+            if let Ok(part) = self.project.part(knife.face.id) {
+                knife.draw(part, &painter, &self.camera, rect);
+            }
+        }
         let cursor = response.hover_pos().and_then(|mouse| {
             hit.and_then(|f| scene.part(f.id).ok().map(|p| scene::add(f.point, p.pos)))
                 .or_else(|| self.camera.bed_point(rect, mouse))
         });
         if let Some([x, y, z]) = cursor {
+            let units = scene.units;
+            let [x, y, z] = [x, y, z].map(|value| value / units.mm());
             painter.text(
                 rect.left_bottom() + egui::vec2(12., -26.),
                 Align2::LEFT_BOTTOM,
-                format!("Курсор: X {x:.1}   Y {y:.1}   Z {z:.1} мм"),
+                format!("Курсор: X {x:.3}   Y {y:.3}   Z {z:.3} {}", units.label()),
                 FontId::proportional(12.),
                 palette.muted,
             );
@@ -1897,38 +2287,51 @@ impl App {
                 );
             }
         }
+        let mut cut_interacting = false;
         if self.hole_mode && preview.is_none() {
-            let depth = (!self.hole_input.through).then_some(self.hole_input.depth);
-            if let Some(face) = hit {
-                if let Ok(part) = self.project.part(face.id) {
-                    scene::hole_guide(
-                        &painter,
-                        &self.camera,
-                        rect,
-                        part,
-                        face,
-                        self.hole_input.diameter,
-                        depth,
-                        palette.accent.gamma_multiply(0.55),
+            let guide_color = egui::Color32::from_rgb(62, 218, 215);
+            if let Some((part, place)) = self
+                .project
+                .face
+                .and_then(|face| self.project.part(face.id).ok())
+                .filter(|part| part.visible && !part.locked)
+                .zip(self.cut.placement)
+            {
+                self.cut
+                    .guide(&painter, &self.camera, rect, part, place, guide_color);
+                if self.cut.snap_active {
+                    painter.text(
+                        self.camera
+                            .project(rect, scene::add(part.pos, place.point))
+                            .0
+                            + egui::vec2(10., 10.),
+                        Align2::LEFT_TOP,
+                        "Сетка",
+                        FontId::proportional(13.),
+                        guide_color,
                     );
                 }
-            }
-            if let Some(face) = self.project.face {
-                if let Ok(part) = self.project.part(face.id) {
-                    scene::hole_guide(
-                        &painter,
-                        &self.camera,
-                        rect,
-                        part,
-                        face,
-                        self.hole_input.diameter,
-                        depth,
-                        palette.accent,
-                    );
+                if enabled {
+                    cut_interacting =
+                        self.cut
+                            .handles(ui, &painter, &self.camera, rect, part, palette);
+                }
+            } else if let Some(face) = hit {
+                if let Some(part) = scene.part(face.id).ok().filter(|part| !part.locked) {
+                    if let Some(place) = cut_tool::Placement::new(part, face.triangle, face.point) {
+                        self.cut.guide(
+                            &painter,
+                            &self.camera,
+                            rect,
+                            part,
+                            place,
+                            guide_color.gamma_multiply(0.65),
+                        );
+                    }
                 }
             }
         }
-        let empty = scene.parts.is_empty() && preview.is_none();
+        let welcome = self.welcome && scene.parts.is_empty() && preview.is_none();
         if preview.is_some() {
             painter.text(
                 rect.left_top() + egui::vec2(12., 10.),
@@ -1948,21 +2351,42 @@ impl App {
                     ));
                 }
             }
-            if response.clicked() && !hand && hovered_handle.is_none() {
+            if let Some(face) = separate {
+                self.begin_separation(face);
+            }
+            if response.clicked()
+                && !hand
+                && hovered_handle.is_none()
+                && !cut_interacting
+                && self.knife.is_none()
+            {
                 if let Some(face) = hit {
                     if self.measure_mode {
-                        let point = scene::add(face.point, self.project.part(face.id).unwrap().pos);
-                        if let Some(a) = self.measure_start.take() {
-                            self.run(command("measure_distance", json!({"a":a,"b":point})));
-                        } else {
-                            self.measure_start = Some(point);
-                            self.set_status("Выберите вторую точку");
+                        if let Some(point) = commands::MeasureAnchor::from_face(&self.project, face)
+                        {
+                            if let Some(a) = self.measure_start.take() {
+                                self.run(command("pin_measurement", json!({"anchors":[a,point]})));
+                            } else {
+                                self.measure_start = Some(point);
+                                self.set_status("Выберите вторую точку");
+                            }
                         }
                     } else if self.face_mode || self.hole_mode {
                         self.run(command(
                             "select_face",
                             json!({"id":face.id,"triangle":face.triangle,"point":face.point}),
                         ));
+                        if self.hole_mode {
+                            self.live_edit.invalidate();
+                            self.cut.placement = self
+                                .project
+                                .part(face.id)
+                                .ok()
+                                .filter(|part| !part.locked)
+                                .and_then(|part| {
+                                    cut_tool::Placement::new(part, face.triangle, face.point)
+                                });
+                        }
                         self.set_status("Точка на грани отмечена");
                     } else {
                         self.select(face.id, modifiers.command || modifiers.shift);
@@ -1980,17 +2404,11 @@ impl App {
                 }
             }
         }
-        if enabled && self.review.is_none() && !self.hole_mode && !self.measure_mode {
-            if let Some(id) = self
-                .first()
-                .filter(|id| self.project.part(*id).is_ok_and(|p| p.visible && !p.locked))
-            {
-                self.quick_bar(ui, rect, id, palette);
-            }
-        }
-        if empty {
+        if welcome {
             let width = (rect.width() - 28.).clamp(180., 380.);
-            let content = egui::Rect::from_center_size(rect.center(), egui::vec2(width, 218.));
+            let item_count = self.settings.recent_projects.len().min(4);
+            let height = 182. + item_count as f32 * 44.;
+            let content = egui::Rect::from_center_size(rect.center(), egui::vec2(width, height));
             ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| {
                 egui::Frame::none()
                     .fill(palette.main)
@@ -2003,30 +2421,120 @@ impl App {
                             if let Some(logo) = &self.logo {
                                 ui.image(egui::load::SizedTexture::new(logo.id(), [44., 44.]));
                             }
-                            ui.label(RichText::new("Откройте 3D-модель").size(22.).strong());
                             ui.label(
                                 RichText::new("Перетащите STL, OBJ или 3MF в окно")
                                     .color(palette.muted),
                             );
                             ui.add_space(6.);
-                            if ui
-                                .add_enabled(enabled, chrome::primary("Выбрать файл", palette))
-                                .clicked()
-                            {
-                                self.choose_open();
-                            }
-                            if ui.link("Описать деталь ассистенту").clicked()
-                            {
-                                self.chat_open = true;
-                                self.properties = false;
-                                self.narrow_tree = false;
-                            }
+                            ui.add_enabled_ui(enabled, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui
+                                        .add(chrome::primary("Открыть 3D-модель", palette))
+                                        .clicked()
+                                    {
+                                        self.choose_open();
+                                    }
+                                    if ui.button("Создать").clicked() {
+                                        self.decide(Decision::New);
+                                    }
+                                });
+                                if item_count > 0 {
+                                    ui.separator();
+                                    ui.label("Недавние проекты");
+                                    for file in self
+                                        .settings
+                                        .recent_projects
+                                        .clone()
+                                        .into_iter()
+                                        .take(item_count)
+                                    {
+                                        let path = file.path;
+                                        let name = path
+                                            .file_name()
+                                            .unwrap_or(path.as_os_str())
+                                            .to_string_lossy();
+                                        let dimensions =
+                                            file.size.map_or_else(String::new, |[x, y, z]| {
+                                                format!("  ·  {x:.2} × {y:.2} × {z:.2} мм")
+                                            });
+                                        let date =
+                                            file.modified.map_or_else(String::new, |stamp| {
+                                                let date = time::OffsetDateTime::from(stamp).date();
+                                                format!(
+                                                    "  ·  {:02}.{:02}.{}",
+                                                    date.day(),
+                                                    u8::from(date.month()),
+                                                    date.year()
+                                                )
+                                            });
+                                        let label = format!(
+                                            "{name}\n{}{}{}",
+                                            path.extension()
+                                                .unwrap_or_default()
+                                                .to_string_lossy()
+                                                .to_uppercase(),
+                                            dimensions,
+                                            date
+                                        );
+                                        if ui
+                                            .add(egui::Button::new(label).truncate())
+                                            .on_hover_text(path.display().to_string())
+                                            .clicked()
+                                        {
+                                            self.open(path);
+                                        }
+                                    }
+                                }
+                            });
                         });
                     });
             });
         }
     }
     fn dialogs(&mut self, ctx: &egui::Context) {
+        if let Some((path, label)) = self.model_removal.take() {
+            let mut open = true;
+            let mut remove = false;
+            egui::Window::new("Удалить файл модели")
+                .open(&mut open)
+                .anchor(Align2::CENTER_CENTER, [0., 0.])
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    ui.label(&label);
+                    remove = ui.button("Удалить").clicked();
+                });
+            if remove {
+                match std::fs::remove_file(&path) {
+                    Ok(()) => {
+                        if self.settings.model.as_ref() == Some(&path) {
+                            self.settings.model = None;
+                            self.settings_changed();
+                        }
+                        self.set_status("Файл модели удалён");
+                    }
+                    Err(err) => self.set_status(format!("Не удалось удалить модель: {err}")),
+                }
+            } else if open {
+                self.model_removal = Some((path, label));
+            }
+        }
+        if self.show_history {
+            egui::Window::new("История операций")
+                .open(&mut self.show_history)
+                .default_width(360.)
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(380.)
+                        .show(ui, |ui| {
+                            if self.project.operations.is_empty() {
+                                ui.label("В проекте ещё нет записанных операций.");
+                            }
+                            for entry in self.project.operations.iter().rev() {
+                                ui.label(entry);
+                            }
+                        });
+                });
+        }
         if let Some(mut tool) = self.tool.take() {
             let mut action = false;
             let mut open = true;
@@ -2054,7 +2562,7 @@ impl App {
                 self.tool = Some(tool);
             }
         }
-        if let Some((path, mut scale)) = self.import.take() {
+        if let Some((path, mut scale, mut center)) = self.import.take() {
             let mut open = true;
             let mut go = false;
             let mf = path
@@ -2078,17 +2586,23 @@ impl App {
                             }
                         });
                     }
+                    ui.checkbox(&mut center, "Центрировать по X/Y и поставить на сетку");
                     if ui.button("Импортировать").clicked() {
                         go = true;
                     }
                 });
             if go {
-                self.preview(
-                    vec![command("import", json!({"path":path,"scale":scale}))],
-                    false,
+                self.start(
+                    Job::Import {
+                        project: self.project.clone(),
+                        path,
+                        scale,
+                        center,
+                    },
+                    JobMode::Edit,
                 );
             } else if open {
-                self.import = Some((path, scale));
+                self.import = Some((path, scale, center));
             }
         }
         if let Some((call, notes)) = self.export.take() {
@@ -2124,7 +2638,8 @@ impl App {
         }
         if self.review.is_some() {
             let mut open = true;
-            let mut accept = false;
+            let mut accept =
+                !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
             let mut cancel = false;
             let mut make_changes = false;
             let mut replan = false;
@@ -2270,15 +2785,19 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.live_edit.invalidate();
+            self.knife = None;
             self.tool = None;
             self.import = None;
             self.export = None;
             self.review = None;
             self.plan_text = None;
             self.decision = None;
+            self.model_removal = None;
             self.axis_drag = None;
             self.moving = None;
             self.hole_mode = false;
+            self.cut.placement = None;
             self.face_mode = false;
         }
         if enabled && !ctx.wants_keyboard_input() {
@@ -2288,6 +2807,9 @@ impl eframe::App for App {
                 } else {
                     self.undo();
                 }
+            }
+            if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Y)) {
+                self.redo();
             }
             if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) {
                 self.save(ctx.input(|i| i.modifiers.shift));
@@ -2300,6 +2822,20 @@ impl eframe::App for App {
             }
             if ctx.input(|i| i.key_pressed(egui::Key::F)) {
                 self.camera.frame(&self.project, self.first().is_some());
+            }
+            if !self.hole_mode && self.knife.is_none() && self.first().is_some() {
+                let pressed = |key| {
+                    ctx.input(|i| !i.modifiers.command && !i.modifiers.alt && i.key_pressed(key))
+                };
+                if pressed(egui::Key::G) {
+                    self.move_mode = !self.move_mode;
+                    self.face_mode = false;
+                    self.measure_mode = false;
+                } else if pressed(egui::Key::R) {
+                    self.open_tool("rotate_part", "Поворот", true);
+                } else if pressed(egui::Key::S) {
+                    self.open_tool("scale_part", "Масштаб", true);
+                }
             }
         }
         if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
@@ -2319,17 +2855,29 @@ impl eframe::App for App {
             .show(ctx, |ui| {
                 if let Some((process, mode)) = &self.active {
                     let progress = process.progress();
+                    let downloading = *mode == JobMode::Download;
                     let can_cancel = !matches!(mode, JobMode::File | JobMode::Save);
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.label(progress);
                         if ui
-                            .add_enabled(can_cancel, egui::Button::new("Отменить"))
+                            .add_enabled(
+                                can_cancel,
+                                egui::Button::new(if downloading {
+                                    "Пауза"
+                                } else {
+                                    "Отменить"
+                                }),
+                            )
                             .clicked()
                         {
                             self.active = None;
                             self.queued_files.clear();
-                            self.set_status("Операция отменена");
+                            self.set_status(if downloading {
+                                "Загрузка приостановлена"
+                            } else {
+                                "Операция отменена"
+                            });
                         }
                     });
                 } else {
@@ -2368,8 +2916,24 @@ impl eframe::App for App {
                         self.tools(ui, palette, narrow, enabled);
                     });
             });
-        if if narrow { self.narrow_tree } else { self.tree } {
-            egui::SidePanel::left("tree")
+        if self.hole_mode || self.knife.is_some() {
+            egui::SidePanel::left("cut-context")
+                .default_width(238.)
+                .width_range(172. ..=310.)
+                .resizable(true)
+                .frame(egui::Frame::none().fill(palette.panel).inner_margin(12.))
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        if self.knife.is_some() {
+                            self.knife_panel(ui, palette, enabled);
+                        } else {
+                            self.hole_panel(ui, palette, enabled);
+                        }
+                    });
+                });
+        }
+        if !self.welcome && if narrow { self.narrow_tree } else { self.tree } {
+            egui::SidePanel::right("tree")
                 .default_width(218.)
                 .min_width(155.)
                 .max_width((screen_width * 0.26).clamp(185., 350.))
@@ -2379,7 +2943,7 @@ impl eframe::App for App {
                     ui.add_enabled_ui(enabled, |ui| self.tree_panel(ui));
                 });
         }
-        if self.properties || self.chat_open {
+        if !self.welcome && (self.properties || self.chat_open) {
             egui::SidePanel::right("tools")
                 .default_width(304.)
                 .min_width(224.)
@@ -2421,11 +2985,144 @@ impl eframe::App for App {
             }
         }
         self.dialogs(ctx);
+        let calls = if enabled
+            && (self.hole_mode || self.knife.is_some())
+            && (self.live_edit.visible || self.live_edit.commit)
+        {
+            let calls = if let Some(knife) = &self.knife {
+                knife.call(&self.project).map(|call| vec![call])
+            } else {
+                self.cut_calls()
+            };
+            match calls {
+                Ok(calls) => calls,
+                Err(err) => {
+                    if self.cut.placement.is_some() || self.knife.is_some() {
+                        self.set_status(format!("Вырез: {err:#}"));
+                    }
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        if let Some(result) = self.live_edit.update(ctx, &self.project, calls) {
+            self.cut.placement = None;
+            self.accept_preview(result);
+        }
     }
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
         if let (Some(renderer), Some(gl)) = (&self.renderer, gl) {
             renderer.destroy(gl);
         }
+    }
+}
+
+fn vector_fields(
+    ui: &mut egui::Ui,
+    label: &str,
+    axes: [&str; 3],
+    state: &mut Option<PositionInput>,
+    id: u32,
+    reference: V3,
+    units: commands::Units,
+    range: std::ops::RangeInclusive<f32>,
+) -> Option<V3> {
+    let field = state.get_or_insert(PositionInput {
+        id,
+        position: reference,
+        values: reference,
+    });
+    if field.id != id || field.position != reference {
+        *field = PositionInput {
+            id,
+            position: reference,
+            values: reference,
+        };
+    }
+    ui.label(label);
+    let scale = units.mm();
+    let mut commit = false;
+    ui.push_id(label, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for (axis, value) in axes.into_iter().zip(&mut field.values) {
+                ui.push_id(axis, |ui| {
+                    let color = match axis {
+                        "X" => egui::Color32::from_rgb(206, 87, 86),
+                        "Y" => egui::Color32::from_rgb(47, 152, 103),
+                        _ => egui::Color32::from_rgb(83, 134, 222),
+                    };
+                    ui.colored_label(color, axis);
+                    let mut scaled = *value / scale;
+                    let response = ui
+                        .add(
+                            egui::DragValue::new(&mut scaled)
+                                .range(*range.start() / scale..=*range.end() / scale)
+                                .speed(0.2 / scale)
+                                .custom_parser(|input| input.trim().replace(',', ".").parse().ok()),
+                        )
+                        .on_hover_text(format!("{} · тяните или нажмите для ввода", units.label()));
+                    if response.changed() {
+                        *value = scaled * scale;
+                        commit |= !response.dragged();
+                    }
+                    commit |= response.drag_stopped();
+                });
+            }
+            ui.weak(units.label());
+        });
+    });
+    (commit && field.values != reference).then_some(field.values)
+}
+
+fn length_field(
+    ui: &mut egui::Ui,
+    title: &str,
+    mm: &mut f32,
+    units: commands::Units,
+    range: std::ops::RangeInclusive<f32>,
+) -> bool {
+    let scale = units.mm();
+    let mut value = *mm / scale;
+    let changed = ui
+        .horizontal(|ui| {
+            ui.label(title);
+            ui.add(
+                egui::DragValue::new(&mut value)
+                    .range(*range.start() / scale..=*range.end() / scale)
+                    .speed(0.2 / scale)
+                    .suffix(format!(" {}", units.label()))
+                    .custom_parser(|input| input.trim().replace(',', ".").parse().ok()),
+            )
+            .changed()
+        })
+        .inner;
+    if changed {
+        *mm = value * scale;
+    }
+    changed
+}
+
+fn format_cut_shape(shape: cut_tool::Shape) -> &'static str {
+    use cut_tool::Shape::*;
+    match shape {
+        Circle => "Круг",
+        Ellipse => "Эллипс",
+        Square => "Квадрат",
+        Rectangle => "Прямоугольник",
+        Rounded => "Скруглённый прямоугольник",
+        Polygon => "Контур по координатам",
+    }
+}
+
+fn format_cut_depth(depth: cut_tool::Depth) -> &'static str {
+    use cut_tool::Depth::*;
+    match depth {
+        Through => "Сквозной",
+        Blind => "Заданная глубина",
+        Next => "До следующей поверхности",
+        Opposite => "До дальней поверхности",
+        Center => "От центра детали",
     }
 }
 
@@ -2447,6 +3144,10 @@ fn argument_label(key: &str) -> &str {
         "wall" => "Стенка, мм",
         "gap" => "Зазор, мм",
         "r" => "Радиус, мм",
+        "major" => "Радиус до оси трубки, мм",
+        "minor" => "Радиус трубки, мм",
+        "segments" | "sides" => "Число сегментов",
+        "keep_positive" => "Оставить сторону по нормали",
         "dx" => "Сдвиг X, мм",
         "dy" => "Сдвиг Y, мм",
         "dz" => "Сдвиг Z, мм",
@@ -2465,12 +3166,45 @@ fn argument_label(key: &str) -> &str {
         "normal" => "Нормаль XYZ",
         "offset" => "Отступ, мм",
         "index" => "Номер отверстия (с 0)",
+        "cut" => "Профиль",
+        "angle" => "Поворот, °",
+        "width" => "Ширина, мм",
+        "radius" => "Радиус, мм",
         _ => key,
     }
 }
 fn edit_value(ui: &mut egui::Ui, value: &mut Value, key: &str) {
     match value {
-        Value::Number(n) if matches!(key, "id" | "tool" | "index" | "count" | "ids") => {
+        Value::Object(fields) => {
+            ui.vertical(|ui| {
+                for (name, field) in fields {
+                    ui.push_id(name, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(argument_label(name));
+                            if name == "shape" {
+                                ui.label(match field.as_str().unwrap_or_default() {
+                                    "ellipse" => "Эллипс",
+                                    "rectangle" => "Прямоугольник",
+                                    "polygon" => "Контур",
+                                    other => other,
+                                });
+                            } else {
+                                edit_value(ui, field, name);
+                            }
+                        })
+                    });
+                }
+            });
+        }
+        Value::Bool(flag) => {
+            ui.checkbox(flag, "");
+        }
+        Value::Number(n)
+            if matches!(
+                key,
+                "id" | "tool" | "index" | "count" | "ids" | "segments" | "sides"
+            ) =>
+        {
             let mut v = n.as_u64().unwrap_or_default();
             if ui.add(egui::DragValue::new(&mut v)).changed() {
                 *value = json!(v);
@@ -2490,6 +3224,9 @@ fn edit_value(ui: &mut egui::Ui, value: &mut Value, key: &str) {
                 .changed()
             {
                 *value = json!(v);
+            }
+            if key == "depth" && ui.small_button("Сквозное").clicked() {
+                *value = Value::Null;
             }
         }
         Value::String(s) if key == "anchor" => {

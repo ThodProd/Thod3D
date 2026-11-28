@@ -18,8 +18,54 @@ pub struct Project {
     pub face: Option<Face>,
     pub bed_target: Option<V3>,
     pub next_id: u32,
+    pub units: Units,
+    pub operations: Vec<String>,
+    pub measurements: Vec<[MeasureAnchor; 2]>,
 }
 
+#[derive(Clone, Copy, Serialize, Deserialize, JsonSchema)]
+pub struct MeasureAnchor {
+    pub id: u32,
+    pub point: V3,
+}
+
+impl MeasureAnchor {
+    pub fn from_face(project: &Project, face: Face) -> Option<Self> {
+        let part = project.part(face.id).ok()?;
+        let point = mat_vec(&mat_inverse(&part.xf)?, face.point);
+        Some(Self { id: face.id, point })
+    }
+
+    pub fn world(self, project: &Project) -> Option<V3> {
+        let part = project.part(self.id).ok().filter(|part| part.visible)?;
+        Some(crate::scene::add(part.pos, mat_vec(&part.xf, self.point)))
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Units {
+    #[default]
+    Mm,
+    Cm,
+    Inch,
+}
+impl Units {
+    pub fn mm(self) -> f32 {
+        match self {
+            Self::Mm => 1.,
+            Self::Cm => 10.,
+            Self::Inch => 25.4,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Mm => "мм",
+            Self::Cm => "см",
+            Self::Inch => "дюйм",
+        }
+    }
+}
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Group {
     pub id: u32,
@@ -167,7 +213,8 @@ impl Project {
                        "world_point":crate::scene::add(f.point,p.pos),"normal":normal(tri)}),
             )
         });
-        json!({"parts":parts,"groups":self.groups,"selection":self.selection,"face":face,"bed_target":self.bed_target})
+        let recent = &self.operations[self.operations.len().saturating_sub(12)..];
+        json!({"parts":parts,"groups":self.groups,"selection":self.selection,"face":face,"bed_target":self.bed_target,"display_units":self.units,"geometry_units":"mm","recent_operations":recent})
     }
 }
 
@@ -182,7 +229,25 @@ pub fn world_mesh(part: &Part) -> Mesh {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+pub fn bounds_of(parts: &[Part]) -> Option<(V3, V3)> {
+    let mut bounds = None;
+    for part in parts {
+        let (lo, hi) = part.mesh.bounds();
+        let (lo, hi) = (
+            crate::scene::add(lo, part.pos),
+            crate::scene::add(hi, part.pos),
+        );
+        bounds = Some(bounds.map_or((lo, hi), |(min, max): (V3, V3)| {
+            (
+                std::array::from_fn(|i| min[i].min(lo[i])),
+                std::array::from_fn(|i| max[i].max(hi[i])),
+            )
+        }));
+    }
+    bounds
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Call {
     pub name: String,
@@ -217,8 +282,14 @@ args!(Empty {});
 args!(Id { id: u32 });
 args!(Ids {ids:Vec<u32>});
 args!(Dimensions {w:f32,d:f32,h:f32,name:Option<String>});
-args!(Cylinder {r:f32,h:f32,name:Option<String>});
-args!(Radius { r: f32 });
+args!(Cylinder {r:f32,h:f32,name:Option<String>,segments:Option<u32>});
+args!(Radius {r:f32,segments:Option<u32>});
+args!(Torus {major:f32,minor:f32,segments:Option<u32>});
+args!(Prism {
+    r: f32,
+    h: f32,
+    sides: u32
+});
 args!(Enclosure {w:f32,d:f32,h:f32,wall:f32,gap:Option<f32>});
 args!(Wall { id: u32, wall: f32 });
 args!(Position {
@@ -264,10 +335,23 @@ args!(Resize {id:u32,w:Option<f32>,d:Option<f32>,h:Option<f32>,proportional:Opti
 args!(ConeArgs {r1:f32,r2:f32,h:f32,name:Option<String>});
 args!(TubeArgs {r_out:f32,r_in:f32,h:f32,name:Option<String>});
 args!(Pocket {id:u32,width:f32,height:f32,depth:Option<f32>,point:Option<V3>,inward:Option<V3>});
+args!(ProfileArgs {id:u32,point:V3,inward:V3,depth:Option<f32>,cut:geometry::ProfileCut});
+args!(ProfileEdit {id:u32,index:usize,depth:Option<f32>,cut:geometry::ProfileCut});
+args!(CutLayer {
+    id: u32,
+    index: usize,
+    enabled: bool
+});
 args!(Plane {
     id: u32,
     normal: V3,
     offset: f32
+});
+args!(Trim {
+    id: u32,
+    normal: V3,
+    offset: f32,
+    keep_positive: bool
 });
 args!(Boolean { id: u32, tool: u32 });
 args!(Align {ids:Vec<u32>,axis:usize,anchor:String});
@@ -277,9 +361,13 @@ args!(FaceArgs {
     point: V3
 });
 args!(Points { a: V3, b: V3 });
+args!(PinMeasurement {
+    anchors: [MeasureAnchor; 2]
+});
+args!(UnitsArgs { units: Units });
 args!(Target { point: Option<V3> });
-args!(Import {path:PathBuf,scale:Option<f32>});
-args!(Export {path:PathBuf,ids:Option<Vec<u32>>,format:Option<String>,separate:Option<bool>});
+args!(Import {path:PathBuf,scale:Option<f32>,center:Option<bool>});
+args!(Export {path:PathBuf,ids:Option<Vec<u32>>,format:Option<String>,separate:Option<bool>,units:Option<Units>});
 
 pub fn registry() -> Vec<Command> {
     use Effect::*;
@@ -299,6 +387,10 @@ pub fn registry() -> Vec<Command> {
         (@defaults $defaults:expr) => { Some($defaults) };
     }
     vec![
+        cmd!("set_units","Задать единицы отображения проекта: mm, cm, inch. Аргументы геометрических команд задаются в мм",Edit,UnitsArgs,p,a,{
+            p.units=a.units;
+            Ok(format!("Единицы проекта: {}",a.units.label()))
+        }),
         cmd!("inspect_project","Дерево, габариты, параметры, выделение и выбранная точка",Read,Empty,p,_a,{Ok(p.inspect().to_string())}),
         cmd!("select_part","Выбрать детали по списку ids",Selection,Ids,p,a,{p.select(a.ids)?;Ok("Выделение обновлено".into())}),
         cmd!("select_face","Выбрать треугольник и точку в локальных координатах детали",Selection,FaceArgs,p,a,{
@@ -322,15 +414,26 @@ pub fn registry() -> Vec<Command> {
         }, |_|json!({"w":40,"d":30,"h":20})),
         cmd!("create_cylinder","Создать цилиндр по радиусу и высоте в мм",Edit,Cylinder,p,a,{
             positive(&[a.r,a.h])?;
-            let id=p.create(a.name.as_deref().unwrap_or("Цилиндр"),Kind::Cylinder{r:a.r,h:a.h,seg:64},[0.;3])?;
+            let id=p.create(a.name.as_deref().unwrap_or("Цилиндр"),Kind::Cylinder{r:a.r,h:a.h,seg:segments(a.segments,64)?},[0.;3])?;
             Ok(format!("Создан цилиндр #{id}"))
-        }, |_|json!({"r":10,"h":20})),
+        }, |_|json!({"r":10,"h":20,"segments":64})),
         cmd!("create_sphere","Создать сферу по радиусу в мм",Edit,Radius,p,a,{
             positive(&[a.r])?;
-            let id=p.create("Сфера",Kind::Sphere{radius:a.r},[0.;3])?;
+            let id=p.create("Сфера",Kind::Sphere{radius:a.r,segments:a.segments.map(|n| segments(Some(n),48)).transpose()?},[0.;3])?;
             p.get(id)?.pos[2] = a.r;
             Ok(format!("Создана сфера #{id}"))
-        }, |_|json!({"r":10})),
+        }, |_|json!({"r":10,"segments":48})),
+        cmd!("create_torus","Создать тор. major — радиус до оси трубки, minor — радиус трубки, оба в мм",Edit,Torus,p,a,{
+            positive(&[a.major,a.minor])?;
+            ensure!(a.major>a.minor,"Большой радиус должен превышать радиус трубки");
+            let id=p.create("Тор",Kind::Torus{major:a.major,minor:a.minor,segments:segments(a.segments,64)?},[0.;3])?;
+            Ok(format!("Создан тор #{id}"))
+        }, |_|json!({"major":18,"minor":4,"segments":64})),
+        cmd!("create_prism","Создать правильную призму по радиусу описанной окружности, высоте и числу сторон",Edit,Prism,p,a,{
+            positive(&[a.r,a.h])?;
+            let id=p.create("Призма",Kind::Cylinder{r:a.r,h:a.h,seg:segments(Some(a.sides),6)?},[0.;3])?;
+            Ok(format!("Создана призма #{id}"))
+        }, |_|json!({"r":12,"h":20,"sides":6})),
         cmd!("create_cone","Создать конус или усечённый конус: r1 — нижний радиус, r2 — верхний, h — высота в мм",Edit,ConeArgs,p,a,{
             ensure!(a.r1.is_finite() && a.r2.is_finite() && a.r1>=0. && a.r2>=0.,"Радиусы не могут быть отрицательными");
             positive(&[a.h,a.r1.max(a.r2)])?;
@@ -544,15 +647,11 @@ pub fn registry() -> Vec<Command> {
                 }
                 _=>bail!("Укажите одновременно point и inward"),
             };
-            let hole=geometry::Hole{point,inward,diameter:a.diameter,depth:a.depth,frame:part.xf};
-            if matches!(part.kind,Kind::Imported) && part.base.is_none() {part.base=Some(part.mesh.clone());}
-            let result=geometry::drill(&part.mesh,&hole)?;
-            part.holes.push(hole);
-            part.mesh=result.into();
+            add_cut(part, point, inward, a.depth, a.diameter, None)?;
             p.face=None;
             Ok(format!("Деталь #{}: отверстие Ø{} мм, {}",a.id,a.diameter,a.depth.map_or_else(||"сквозное".into(),|d|format!("глубина {d} мм"))))
         }, |id|json!({"id":id,"diameter":5,"depth":null})),
-        cmd!("cut_pocket","Вырезать прямоугольник width×height мм в выбранной точке грани. Для сквозного depth=null, иначе глубина мм. Деталь после этого становится обычной сеткой",Edit,Pocket,p,a,{
+        cmd!("cut_pocket","Вырезать прямоугольник width×height мм в выбранной точке грани. Для сквозного depth=null, иначе глубина мм",Edit,Pocket,p,a,{
             let face=p.face.filter(|face|face.id==a.id);
             let part=p.edit(a.id)?;
             let (point,inward)=match (a.point,a.inward) {
@@ -563,13 +662,33 @@ pub fn registry() -> Vec<Command> {
                 }
                 _=>bail!("Укажите одновременно point и inward"),
             };
-            let result=geometry::pocket(&part.mesh,point,inward,a.width,a.height,a.depth)?;
-            bake(part,result); p.face=None;
+            let cut=geometry::ProfileCut{profile:geometry::Profile::Rectangle{width:a.width,height:a.height,radius:0.},angle:0.};
+            add_cut(part,point,inward,a.depth,0.,Some(cut))?; p.face=None;
             Ok(format!("Деталь #{}: прямоугольный вырез {}×{} мм, {}",a.id,a.width,a.height,a.depth.map_or_else(||"сквозной".into(),|d|format!("глубина {d} мм"))))
         }, |id|json!({"id":id,"width":20,"height":10,"depth":null})),
+        cmd!("cut_profile","Вычесть профиль по направлению inward от локальной точки point. depth в мм или null для сквозного. Угол поворота профиля в градусах",Edit,ProfileArgs,p,a,{
+            add_cut(p.edit(a.id)?,a.point,a.inward,a.depth,0.,Some(a.cut))?;
+            p.face=None;
+            Ok(format!("Деталь #{}: вырез по профилю",a.id))
+        }),
+        cmd!("edit_profile_cut","Изменить форму, угол или глубину сохранённого выреза. index начинается с 0",Edit,ProfileEdit,p,a,{
+            let part=p.edit(a.id)?;
+            let cut=part.holes.get_mut(a.index).context("Вырез не найден")?;
+            ensure!(cut.profile.is_some(), "Для круглого отверстия используйте edit_hole");
+            cut.profile=Some(a.cut);cut.depth=a.depth;
+            part.rebuild()?;p.face=None;
+            Ok("Вырез обновлён".into())
+        }),
+        cmd!("set_cut_layer","Включить или отключить отдельный слой выреза и пересобрать деталь",Edit,CutLayer,p,a,{
+            let part=p.edit(a.id)?;
+            part.holes.get_mut(a.index).context("Слой выреза не найден")?.enabled=a.enabled;
+            part.rebuild()?;p.face=None;
+            Ok(if a.enabled { "Слой включён" } else { "Слой скрыт" }.into())
+        }),
         cmd!("edit_hole","Изменить параметры сохранённого отверстия. index начинается с 0",Edit,HoleEdit,p,a,{
             let part=p.edit(a.id)?;
             let hole=part.holes.get_mut(a.index).context("Отверстие не найдено")?;
+            ensure!(hole.profile.is_none(), "Для профильного выреза используйте edit_profile_cut");
             hole.diameter=a.diameter;hole.depth=a.depth;
             if let Some(point)=a.point {hole.point=point;}
             part.rebuild()?;p.face=None;
@@ -588,12 +707,43 @@ pub fn registry() -> Vec<Command> {
             p.select(vec![a.id,id])?;
             Ok(format!("Разрез: детали #{} и #{id}",a.id))
         }, |id|json!({"id":id,"normal":[0,0,1],"offset":5})),
+        cmd!("separate_face","Разделить замкнутую деталь плоскостью на два тела, сохранив исходную деталь скрытой",Edit,Plane,p,a,{
+            let part=p.edit(a.id)?;
+            let n=geometry::unit(a.normal)?;
+            ensure!(a.offset.is_finite(),"Некорректное положение плоскости");
+            let solid=geometry::solid(&part.mesh)?;
+            let (inside,outside)=solid.split_by_plane(n.map(f64::from), f64::from(a.offset-geometry::dot(n,part.pos)));
+            let (inside,outside)=(geometry::mesh(&inside)?,geometry::mesh(&outside)?);
+            part.visible=false;
+            let original=part.clone();
+            let first=duplicate(p,&original,0,0.," · сторона");
+            let second=duplicate(p,&original,0,0.," · основа");
+            let side=p.get(first)?; bake(side,outside); side.visible=true;
+            let base=p.get(second)?; bake(base,inside); base.visible=true;
+            p.select(vec![first])?;
+            Ok(format!("Отделена сторона: детали #{first} и #{second}"))
+        }),
         cmd!("merge_bodies","Объединить два замкнутых тела id и tool",Edit,Boolean,p,a,{
-            boolean(p,a.id,a.tool,true)
+            boolean(p,a.id,a.tool,BooleanMode::Union)
         }, |id|json!({"id":id,"tool":null})),
         cmd!("subtract_bodies","Вычесть замкнутое тело tool из id. Инструмент скрывается",Edit,Boolean,p,a,{
-            boolean(p,a.id,a.tool,false)
+            boolean(p,a.id,a.tool,BooleanMode::Difference)
         }, |id|json!({"id":id,"tool":null})),
+        cmd!("intersect_bodies","Сохранить общий объём двух тел. Тело tool скрывается",Edit,Boolean,p,a,{
+            boolean(p,a.id,a.tool,BooleanMode::Intersection)
+        }, |id|json!({"id":id,"tool":null})),
+        cmd!("trim_by_plane","Оставить только одну сторону мировой плоскости на замкнутой детали",Edit,Trim,p,a,{
+            let part=p.edit(a.id)?;
+            let n=geometry::unit(a.normal)?;
+            ensure!(a.offset.is_finite(),"Некорректное положение плоскости");
+            let solid=geometry::solid(&part.mesh)?;
+            let (positive,negative)=solid.split_by_plane(n.map(f64::from),f64::from(a.offset-geometry::dot(n,part.pos)));
+            let keep=if a.keep_positive {positive} else {negative};
+            let result=geometry::mesh(&keep)?;
+            ensure!(keep.volume()<solid.volume()-1e-5,"Плоскость не срезает объём");
+            bake(part,result);p.face=None;
+            Ok(format!("Деталь #{}: выполнен плоский срез",a.id))
+        }, |id|json!({"id":id,"normal":[0,0,1],"offset":5,"keep_positive":false})),
         cmd!("split_loose_shells","Разбить сетку на несвязанные оболочки",Edit,Id,p,a,{
             let part=p.edit(a.id)?;
             let pieces=geometry::shells(&part.mesh);
@@ -620,13 +770,36 @@ pub fn registry() -> Vec<Command> {
             let d:V3=std::array::from_fn(|i| a.b[i]-a.a[i]);
             Ok(format!("Расстояние: {:.3} мм",geometry::dot(d,d).sqrt()))
         }),
+        cmd!("pin_measurement","Закрепить измерение между локальными опорными точками деталей",Edit,PinMeasurement,p,a,{
+            ensure!(p.measurements.len()<256,"Можно закрепить до 256 измерений");
+            let [a_point,b_point]=a.anchors.map(|anchor|anchor.world(p));
+            let delta=crate::scene::sub(a_point.context("Первая точка недоступна")?,b_point.context("Вторая точка недоступна")?);
+            let length=geometry::dot(delta,delta).sqrt();
+            ensure!(length.is_finite(),"Некорректные точки измерения");
+            p.measurements.push(a.anchors);
+            Ok(format!("Расстояние: {:.4} {}",length/p.units.mm(),p.units.label()))
+        }),
+        cmd!("clear_measurements","Снять все закреплённые измерения",Edit,Empty,p,_a,{
+            p.measurements.clear();
+            Ok("Измерения сняты".into())
+        }),
         cmd!("validate_for_print","Проверить сетки перед экспортом: замкнутость, согласованность и размеры",Read,Ids,p,a,{
             Ok(a.ids.into_iter().map(|id|p.part(id).map(print_report)).collect::<Result<Vec<_>>>()?.join("\n"))
         }),
         cmd!("import","Импортировать STL, OBJ или 3MF из указанного пользователем пути. scale задаёт число мм в единице STL и OBJ",Edit,Import,p,a,{
-            import::import(p,&a.path,a.scale.unwrap_or(1.))
+            let start = p.parts.len();
+            let note = import::import(p,&a.path,a.scale.unwrap_or(1.))?;
+            p.face = None;
+            if a.center.unwrap_or(false) {
+                let (lo,hi)=bounds_of(&p.parts[start..]).context("В файле нет деталей")?;
+                let delta=[-(lo[0]+hi[0])*0.5,-(lo[1]+hi[1])*0.5,-lo[2]];
+                for part in &mut p.parts[start..] {
+                    part.pos=crate::scene::add(part.pos,delta);
+                }
+            }
+            Ok(note)
         }),
-        cmd!("export","Экспортировать ids (по умолчанию видимые) в выбранный путь. separate=true: путь к папке и format stl или 3mf",File,Export,p,a,{
+        cmd!("export","Экспортировать ids (по умолчанию видимые) в выбранный путь. separate=true: путь к папке и format stl, obj или 3mf. units по умолчанию mm",File,Export,p,a,{
             export(p,a)
         }),
         cmd!("save_project","Сохранить редактируемый проект в указанный пользователем файл. Требуется подтверждение",File,Import,p,a,{
@@ -645,6 +818,14 @@ fn positive(numbers: &[f32]) -> Result<()> {
         "Размеры должны быть от 0,0001 до 1 000 000 мм"
     );
     Ok(())
+}
+fn segments(value: Option<u32>, default: u32) -> Result<u32> {
+    let count = value.unwrap_or(default);
+    ensure!(
+        (3..=256).contains(&count),
+        "Число сегментов должно быть от 3 до 256"
+    );
+    Ok(count)
 }
 fn name(s: &str) -> Result<()> {
     ensure!(
@@ -674,6 +855,8 @@ fn duplicate(p: &mut Project, src: &Part, axis: usize, delta: f32, suffix: &str)
     p.next_id
 }
 fn remove(p: &mut Project, id: u32) {
+    p.measurements
+        .retain(|anchors| anchors.iter().all(|anchor| anchor.id != id));
     p.parts.retain(|part| part.id != id);
     p.selection.retain(|&selected| selected != id);
     if p.face.is_some_and(|face| face.id == id) {
@@ -686,6 +869,31 @@ fn bake(part: &mut Part, mesh: Mesh) {
     part.base = None;
     part.holes.clear();
     part.xf = IDENTITY;
+}
+fn add_cut(
+    part: &mut Part,
+    point: V3,
+    inward: V3,
+    depth: Option<f32>,
+    diameter: f32,
+    profile: Option<geometry::ProfileCut>,
+) -> Result<()> {
+    let hole = geometry::Hole {
+        point,
+        inward,
+        diameter,
+        depth,
+        frame: part.xf,
+        profile,
+        enabled: true,
+    };
+    let result = geometry::drill(&part.mesh, &hole)?;
+    if matches!(part.kind, Kind::Imported) && part.base.is_none() {
+        part.base = Some(part.mesh.clone());
+    }
+    part.holes.push(hole);
+    part.mesh = result.into();
+    Ok(())
 }
 /// Применить поворот/отражение/масштаб `m` (в мировых осях) вокруг центра детали,
 /// сохранив параметры и отверстия. Центр по X/Y и нижняя точка по Z остаются на месте.
@@ -710,37 +918,48 @@ fn transform(part: &mut Part, m: M3) -> Result<()> {
     }
     Ok(())
 }
-fn boolean(p: &mut Project, id: u32, tool: u32, union: bool) -> Result<String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BooleanMode {
+    Union,
+    Difference,
+    Intersection,
+}
+
+fn boolean(p: &mut Project, id: u32, tool: u32, mode: BooleanMode) -> Result<String> {
     ensure!(id != tool, "Выберите две разные детали");
     let b = p.part(tool)?;
-    ensure!(!b.locked || !union, "Инструмент заблокирован");
+    ensure!(
+        !b.locked || mode == BooleanMode::Difference,
+        "Инструмент заблокирован"
+    );
     let b = geometry::solid(&world_mesh(b))?;
     let a = p.edit(id)?;
     let [x, y, z] = a.pos.map(f64::from);
     let b = b.translate(-x, -y, -z);
     let original = geometry::solid(&a.mesh)?;
-    let output = if union {
-        original.union(&b)
-    } else {
-        original.difference(&b)
+    let output = match mode {
+        BooleanMode::Union => original.union(&b),
+        BooleanMode::Difference => original.difference(&b),
+        BooleanMode::Intersection => original.intersection(&b),
     };
     let m = geometry::mesh(&output)?;
     ensure!(
-        union || output.volume() < original.volume() - 1e-5,
+        mode != BooleanMode::Difference || output.volume() < original.volume() - 1e-5,
         "Тела не пересекаются"
     );
     bake(a, m);
-    if union {
+    if mode == BooleanMode::Union {
         remove(p, tool);
     } else {
         p.get(tool)?.visible = false;
     }
     p.select(vec![id])?;
-    Ok(if union {
-        "Тела объединены".into()
-    } else {
-        "Инструмент вычтен".into()
-    })
+    Ok(match mode {
+        BooleanMode::Union => "Тела объединены",
+        BooleanMode::Difference => "Инструмент вычтен",
+        BooleanMode::Intersection => "Сохранено пересечение тел",
+    }
+    .into())
 }
 pub fn report(part: &Part) -> String {
     let [x, y, z] = part.mesh.size();
@@ -756,27 +975,73 @@ pub fn print_report(part: &Part) -> String {
     };
     format!("{} · {intersection}", report(part))
 }
-fn save_export(path: &Path, format: &str, parts: &[&Part], overwrite: bool) -> Result<()> {
+fn save_export(
+    path: &Path,
+    format: &str,
+    parts: &[&Part],
+    overwrite: bool,
+    units: Units,
+) -> Result<()> {
     let folder = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let temp = tempfile::NamedTempFile::new_in(folder)?;
-    if format == "stl" {
-        let tris = parts.iter().flat_map(|p| world_mesh(p).tris).collect();
-        Mesh { tris }.write_stl("Thod3D", temp.path())?;
-    } else {
-        let objects: Vec<_> = parts
-            .iter()
-            .map(|part| (part.name.clone(), world_mesh(part), part.color))
-            .collect();
-        crate::export3mf::write_3mf(&objects, temp.path())?;
+    let scale = units.mm();
+    match format {
+        "stl" => {
+            let tris = parts.iter().flat_map(|p| world_mesh(p).tris).collect();
+            let mut mesh = Mesh { tris };
+            mesh.scale([scale.recip(); 3]);
+            mesh.write_stl("Thod3D", temp.path())?;
+        }
+        "obj" => write_obj(parts, temp.path(), scale)?,
+        _ => {
+            let objects: Vec<_> = parts
+                .iter()
+                .map(|part| (part.name.clone(), world_mesh(part), part.color))
+                .collect();
+            crate::export3mf::write_3mf(&objects, temp.path(), units)?;
+        }
     }
     if overwrite {
         temp.persist(path)?;
     } else {
         temp.persist_noclobber(path)?;
     }
+    Ok(())
+}
+fn write_obj(parts: &[&Part], path: &Path, scale: f32) -> Result<()> {
+    use std::{
+        collections::HashMap,
+        io::{BufWriter, Write},
+    };
+    let mut file = BufWriter::new(std::fs::File::create(path)?);
+    writeln!(file, "# Thod3D")?;
+    let mut next = 1;
+    for part in parts {
+        let name = part.name.replace(['\r', '\n', '#'], "_");
+        writeln!(file, "o {name}")?;
+        let mut vertices = HashMap::new();
+        for tri in &part.mesh.tris {
+            let mut indices = [0; 3];
+            for (index, &point) in indices.iter_mut().zip(tri) {
+                let key = geometry::vertex_key(point);
+                if let Some(&previous) = vertices.get(&key) {
+                    *index = previous;
+                } else {
+                    let [x, y, z] = crate::scene::add(point, part.pos).map(|v| v / scale);
+                    writeln!(file, "v {x} {y} {z}")?;
+                    *index = next;
+                    vertices.insert(key, next);
+                    next += 1;
+                }
+            }
+            let [a, b, c] = indices;
+            writeln!(file, "f {a} {b} {c}")?;
+        }
+    }
+    file.flush()?;
     Ok(())
 }
 fn export(p: &Project, a: Export) -> Result<String> {
@@ -796,9 +1061,10 @@ fn export(p: &Project, a: Export) -> Result<String> {
     }
     .to_ascii_lowercase();
     ensure!(
-        ["stl", "3mf"].contains(&format.as_str()),
-        "Доступен экспорт STL и 3MF"
+        ["stl", "obj", "3mf"].contains(&format.as_str()),
+        "Доступен экспорт STL, OBJ и 3MF"
     );
+    let units = a.units.unwrap_or_default();
     let diagnostics = parts
         .iter()
         .map(|part| print_report(part))
@@ -823,7 +1089,7 @@ fn export(p: &Project, a: Export) -> Result<String> {
             let path = a
                 .path
                 .join(format!("{}-{}.{}", part.id, file.trim(), format));
-            if let Err(e) = save_export(&path, &format, &[part], false) {
+            if let Err(e) = save_export(&path, &format, &[part], false, units) {
                 for target in &targets {
                     let _ = std::fs::remove_file(target);
                 }
@@ -841,7 +1107,7 @@ fn export(p: &Project, a: Export) -> Result<String> {
                 "Выберите новое имя для экспорта. Этот файл использован при импорте."
             );
         }
-        save_export(&a.path, &format, &parts, true)?;
+        save_export(&a.path, &format, &parts, true, units)?;
         1
     };
     Ok(format!(
@@ -858,6 +1124,7 @@ pub fn call(p: &mut Project, command: &Call) -> Result<String> {
     let mut candidate = p.clone();
     let note = (spec.execute)(&mut candidate, command.args.clone())?;
     if spec.effect == Effect::Edit {
+        candidate.operations.push(note.clone());
         candidate.validate()?;
     }
     if matches!(spec.effect, Effect::Edit | Effect::Selection) {

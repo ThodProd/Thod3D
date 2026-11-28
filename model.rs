@@ -287,6 +287,13 @@ pub enum Kind {
     },
     Sphere {
         radius: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        segments: Option<u32>,
+    },
+    Torus {
+        major: f32,
+        minor: f32,
+        segments: u32,
     },
     /// Конус или усечённый конус: r1 — нижний радиус, r2 — верхний.
     Cone {
@@ -400,8 +407,22 @@ impl Part {
                     &crate::geometry::solid(&m)?.union(&crate::geometry::solid(&guide)?),
                 )?;
             }
-            Kind::Sphere { radius } => {
-                m = crate::geometry::mesh(&manifold_csg::Manifold::sphere(f64::from(radius), 48))?
+            Kind::Sphere { radius, segments } => {
+                m = crate::geometry::mesh(&manifold_csg::Manifold::sphere(
+                    f64::from(radius),
+                    segments.unwrap_or(48) as i32,
+                ))?
+            }
+            Kind::Torus {
+                major,
+                minor,
+                segments,
+            } => {
+                let (major, minor) = (f64::from(major), f64::from(minor));
+                let profile = manifold_csg::CrossSection::circle(minor, 48).translate(major, 0.);
+                let solid = manifold_csg::Manifold::revolve(&profile, segments as i32, 360.);
+                let outer = major + minor;
+                m = crate::geometry::mesh(&solid.translate(outer, outer, minor))?;
             }
             Kind::Extrusion { ref points, height } => {
                 m = crate::geometry::extrusion(points, height)?
@@ -446,7 +467,7 @@ impl Part {
             }
         }
         let mut frame = IDENTITY;
-        for hole in &self.holes {
+        for hole in self.holes.iter().filter(|hole| hole.enabled) {
             if frame != hole.frame {
                 let inverse = mat_inverse(&frame)
                     .ok_or_else(|| anyhow::anyhow!("Некорректное преобразование отверстия"))?;

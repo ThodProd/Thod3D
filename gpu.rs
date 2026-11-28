@@ -27,7 +27,7 @@ struct PartRender {
     mesh: Arc<Mesh>,
     position: V3,
     color: [f32; 3],
-    triangle: Option<usize>,
+    highlight: Vec<std::ops::Range<usize>>,
 }
 const VERTEX: &str = "#version 330
 layout(location=0) in vec3 position;
@@ -97,6 +97,7 @@ impl Renderer {
         camera: &Camera,
         hit: Option<crate::commands::Face>,
         moving: Option<(u32, V3)>,
+        highlighted: Option<(u32, &[usize])>,
     ) {
         let state = self.0.clone();
         let matrix = scene::view_projection(camera, rect);
@@ -114,13 +115,22 @@ impl Renderer {
                 } else {
                     Color32::from_rgb(153, 164, 181)
                 };
+                let mut highlight: Vec<std::ops::Range<usize>> = Vec::new();
+                if let Some((_, triangles)) = highlighted.filter(|(id, _)| *id == p.id) {
+                    for &index in triangles {
+                        match highlight.last_mut() {
+                            Some(range) if range.end == index => range.end += 1,
+                            _ => highlight.push(index..index + 1),
+                        }
+                    }
+                }
                 PartRender {
                     mesh: p.mesh.clone(),
                     position: moving
                         .filter(|m| m.0 == p.id)
                         .map_or(p.pos, |m| scene::add(p.pos, m.1)),
                     color: [color.r(), color.g(), color.b()].map(|v| f32::from(v) / 255.),
-                    triangle: project.face.filter(|f| f.id == p.id).map(|f| f.triangle),
+                    highlight,
                 }
             })
             .collect();
@@ -186,9 +196,15 @@ impl State {
                 gl.uniform_3_f32_slice(Some(&self.offset), &p.position);
                 gl.uniform_3_f32_slice(Some(&self.tint), &p.color);
                 gl.draw_arrays(glow::TRIANGLES, 0, *count);
-                if let Some(index) = p.triangle.filter(|i| *i < p.mesh.tris.len()) {
+                if !p.highlight.is_empty() {
                     gl.uniform_3_f32_slice(Some(&self.tint), &[0.98, 0.72, 0.25]);
-                    gl.draw_arrays(glow::TRIANGLES, (index * 3) as i32, 3);
+                    for range in &p.highlight {
+                        gl.draw_arrays(
+                            glow::TRIANGLES,
+                            (range.start * 3) as i32,
+                            (range.len() * 3) as i32,
+                        );
+                    }
                 }
             }
             self.buffers.retain(|key, (_, buffer, _)| {

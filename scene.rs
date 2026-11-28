@@ -1,5 +1,5 @@
 use crate::{
-    commands::{Face, Project},
+    commands::{Face, Project, Units},
     geometry::{cross, dot},
     model::{normal, Part, V3},
     theme::Theme,
@@ -30,7 +30,7 @@ pub fn add(a: V3, b: V3) -> V3 {
 pub fn sub(a: V3, b: V3) -> V3 {
     std::array::from_fn(|i| a[i] - b[i])
 }
-fn scale(v: V3, f: f32) -> V3 {
+pub fn scale(v: V3, f: f32) -> V3 {
     v.map(|n| n * f)
 }
 impl Camera {
@@ -38,18 +38,14 @@ impl Camera {
         *self = Self::default();
         self.frame(project, false);
     }
-    pub fn orbit(&mut self, delta: Vec2) {
+    pub fn orbit(&mut self, delta: Vec2, invert_y: bool) {
         self.yaw = (self.yaw + delta.x * 0.008).rem_euclid(std::f32::consts::TAU);
-        let limit = if self.pitch > 0. {
-            std::f32::consts::FRAC_PI_2
-        } else {
-            0.
-        };
-        self.pitch = (self.pitch + delta.y * 0.008).clamp(-std::f32::consts::FRAC_PI_2, limit);
+        let vertical = if invert_y { delta.y } else { -delta.y };
+        let pole = std::f32::consts::FRAC_PI_2;
+        self.pitch = (self.pitch + vertical * 0.008).clamp(-pole, pole);
     }
     pub fn pan(&mut self, rect: Rect, delta: Vec2) {
         self.center = sub(self.center, self.drag(rect, delta));
-        self.center[2] = self.center[2].max(0.);
     }
     fn axes(&self) -> (V3, V3, V3) {
         let (sy, cy) = self.yaw.sin_cos();
@@ -89,13 +85,18 @@ impl Camera {
             (eye, add(forward, offset))
         }
     }
-    pub fn bed_point(&self, rect: Rect, mouse: Pos2) -> Option<V3> {
+    pub fn plane_point(&self, rect: Rect, mouse: Pos2, point: V3, normal: V3) -> Option<V3> {
         let (eye, ray) = self.ray(rect, mouse);
-        if ray[2].abs() < 1e-6 {
+        let alignment = dot(ray, normal);
+        if alignment.abs() < 1e-5 {
             return None;
         }
-        let t = -eye[2] / ray[2];
-        (t > 0.).then(|| [eye[0] + ray[0] * t, eye[1] + ray[1] * t, 0.])
+        let t = dot(sub(point, eye), normal) / alignment;
+        (t.is_finite() && t > 0.).then(|| add(eye, scale(ray, t)))
+    }
+    pub fn bed_point(&self, rect: Rect, mouse: Pos2) -> Option<V3> {
+        self.plane_point(rect, mouse, [0.; 3], [0., 0., 1.])
+            .map(|[x, y, _]| [x, y, 0.])
     }
     pub fn drag(&self, rect: Rect, delta: Vec2) -> V3 {
         let (right, up, _) = self.axes();
@@ -124,7 +125,7 @@ impl Camera {
         }
     }
 }
-fn triangle_depth(origin: V3, ray: V3, tri: [V3; 3]) -> Option<f32> {
+pub fn triangle_depth(origin: V3, ray: V3, tri: [V3; 3]) -> Option<f32> {
     let a = sub(tri[1], tri[0]);
     let b = sub(tri[2], tri[0]);
     let h = cross(ray, b);
@@ -197,58 +198,6 @@ pub fn handles(camera: &Camera, rect: Rect, part: &Part, offset: V3) -> Vec<Hand
     handles
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn hole_guide(
-    painter: &egui::Painter,
-    camera: &Camera,
-    rect: Rect,
-    part: &Part,
-    face: Face,
-    diameter: f32,
-    depth: Option<f32>,
-    color: Color32,
-) {
-    let Some(tri) = part.mesh.tris.get(face.triangle) else {
-        return;
-    };
-    let n = normal(tri);
-    let seed = if n[2].abs() > 0.9 {
-        [1., 0., 0.]
-    } else {
-        [0., 0., 1.]
-    };
-    let Ok(u) = crate::geometry::unit(cross(seed, n)) else {
-        return;
-    };
-    let v = cross(n, u);
-    let center = add(face.point, part.pos);
-    // Для сквозного отверстия показываем направление стрелкой длиной в 1.5 диаметра.
-    let reach = depth.unwrap_or(diameter * 1.5);
-    let ring = |shift: f32| -> Vec<Pos2> {
-        let base = add(center, scale(n, -shift));
-        (0..=48)
-            .map(|i| {
-                let (sin, cos) = (i as f32 * std::f32::consts::TAU / 48.).sin_cos();
-                let offset = scale(add(scale(u, cos), scale(v, sin)), diameter * 0.5);
-                camera.project(rect, add(base, offset)).0
-            })
-            .collect()
-    };
-    let top = ring(0.);
-    let bottom = ring(reach);
-    let thin = Stroke::new(1.2_f32, color.gamma_multiply(0.8));
-    for q in [0, 12, 24, 36] {
-        painter.line_segment([top[q], bottom[q]], thin);
-    }
-    if depth.is_some() {
-        painter.add(egui::Shape::line(bottom, thin));
-    }
-    let tip = camera.project(rect, add(center, scale(n, -reach))).0;
-    let start = camera.project(rect, center).0;
-    painter.arrow(start, tip - start, Stroke::new(1.6_f32, color));
-    painter.add(egui::Shape::line(top, Stroke::new(2.0_f32, color)));
-}
-
 pub fn draw(
     painter: &egui::Painter,
     rect: Rect,
@@ -258,8 +207,10 @@ pub fn draw(
     hit: Option<Face>,
     moving: Option<(u32, V3)>,
     gpu: Option<&crate::gpu::Renderer>,
+    highlighted: Option<(u32, &[usize])>,
 ) {
-    let step = 10_f32.powf((camera.distance / 30.).log10().floor());
+    let units = project.units;
+    let step = units.mm() * 10_f32.powf((camera.distance / (30. * units.mm())).log10().floor());
     let center = camera.center;
     let grid_start = (center[0] / step).floor() * step;
     let grid_left = (center[1] / step).floor() * step;
@@ -291,9 +242,20 @@ pub fn draw(
             }
         }
     }
-    rulers(painter, rect, theme, camera, step, grid_start, grid_left);
+    rulers(
+        painter, rect, theme, camera, step, grid_start, grid_left, units,
+    );
     if let Some(gpu) = gpu {
-        gpu.draw(painter, rect, project, theme, camera, hit, moving);
+        gpu.draw(
+            painter,
+            rect,
+            project,
+            theme,
+            camera,
+            hit,
+            moving,
+            highlighted,
+        );
     } else {
         let mut faces = Vec::new();
         for p in project.parts.iter().filter(|p| p.visible) {
@@ -317,9 +279,9 @@ pub fn draw(
                     continue;
                 }
                 let light = (0.48 + 0.52 * dot(normal(t), [-0.3, -0.45, 0.84]).abs()).min(1.);
-                let active = project
-                    .face
-                    .is_some_and(|f| f.id == p.id && f.triangle == index);
+                let active = highlighted.is_some_and(|(id, triangles)| {
+                    id == p.id && triangles.binary_search(&index).is_ok()
+                });
                 let color = if active {
                     Color32::from_rgb(245, 182, 78)
                 } else {
@@ -397,9 +359,9 @@ pub fn draw(
                 }
             }
         }
-        let [x, y, z] = p.mesh.size();
+        let [x, y, z] = p.mesh.size().map(|v| v / units.mm());
         let label = painter.layout_no_wrap(
-            format!("{x:.1} × {y:.1} × {z:.1} мм"),
+            format!("{x:.3} × {y:.3} × {z:.3} {}", units.label()),
             FontId::proportional(12.),
             theme.text,
         );
@@ -407,13 +369,26 @@ pub fn draw(
         let label_rect = Rect::from_min_size(origin, label.size()).expand2(egui::vec2(6., 3.));
         painter.rect_filled(label_rect, 6., theme.main);
         painter.galley(origin, label, theme.text);
-        dimensions(painter, rect, theme, camera, pos, lo, hi);
+        dimensions(painter, rect, theme, camera, pos, lo, hi, units);
+    }
+    for anchors in &project.measurements {
+        let [a, b] = anchors.map(|anchor| {
+            let point = anchor.world(project)?;
+            Some(
+                moving
+                    .filter(|(id, _)| *id == anchor.id)
+                    .map_or(point, |(_, delta)| add(point, delta)),
+            )
+        });
+        if let (Some(a), Some(b)) = (a, b) {
+            dimension(painter, rect, theme, camera, a, b, theme.accent, units);
+        }
     }
     axis_triad(painter, camera, rect, theme);
     painter.text(
         rect.left_bottom() + egui::vec2(12., -8.),
         Align2::LEFT_BOTTOM,
-        format!("Сетка {step} мм"),
+        format!("Сетка {} {}", fmt_mm(step / units.mm()), units.label()),
         FontId::proportional(12.),
         theme.muted,
     );
@@ -436,11 +411,6 @@ fn fmt_mm(v: f32) -> String {
     }
 }
 
-fn fmt_dim(mm: f32) -> String {
-    let s = format!("{mm:.1}");
-    s.strip_suffix(".0").unwrap_or(&s).to_string()
-}
-
 /// Оси X/Y на столе и подписи делений в мм вдоль них.
 fn rulers(
     painter: &egui::Painter,
@@ -450,6 +420,7 @@ fn rulers(
     step: f32,
     start: f32,
     left: f32,
+    units: Units,
 ) {
     let reach = 20. * step;
     let center = camera.center;
@@ -492,7 +463,10 @@ fn rulers(
         }
         let x = start + i as f32 * step;
         let y = left + i as f32 * step;
-        for (p, text) in [([x, axis_y, 0.], fmt_mm(x)), ([axis_x, y, 0.], fmt_mm(y))] {
+        for (p, text) in [
+            ([x, axis_y, 0.], fmt_mm(x / units.mm())),
+            ([axis_x, y, 0.], fmt_mm(y / units.mm())),
+        ] {
             let (pos, depth) = camera.project(rect, p);
             if depth > 0.01 && rect.contains(pos) {
                 painter.text(
@@ -516,6 +490,7 @@ fn dimension(
     a: V3,
     b: V3,
     color: Color32,
+    units: Units,
 ) {
     let ((pa, da), (pb, db)) = (camera.project(rect, a), camera.project(rect, b));
     if da <= 0.01 || db <= 0.01 {
@@ -529,7 +504,7 @@ fn dimension(
     }
     let mid = pa + (pb - pa) * 0.5;
     let label = painter.layout_no_wrap(
-        format!("{} мм", fmt_dim(mm)),
+        format!("{} {}", fmt_mm(mm / units.mm()), units.label()),
         FontId::proportional(12.),
         theme.text,
     );
@@ -549,6 +524,7 @@ fn dimensions(
     pos: V3,
     lo: V3,
     hi: V3,
+    units: Units,
 ) {
     let (_, _, forward) = camera.axes();
     let span = (0..3).map(|k| hi[k] - lo[k]).fold(0., f32::max);
@@ -570,6 +546,7 @@ fn dimensions(
         [pos[0] + lo[0], ey + sy, z0],
         [pos[0] + hi[0], ey + sy, z0],
         AXIS_COLORS[0],
+        units,
     );
     dimension(
         painter,
@@ -579,6 +556,7 @@ fn dimensions(
         [ex + sx, pos[1] + lo[1], z0],
         [ex + sx, pos[1] + hi[1], z0],
         AXIS_COLORS[1],
+        units,
     );
     dimension(
         painter,
@@ -588,6 +566,7 @@ fn dimensions(
         [ex + sx, ey + sy, z0],
         [ex + sx, ey + sy, pos[2] + hi[2]],
         AXIS_COLORS[2],
+        units,
     );
 }
 

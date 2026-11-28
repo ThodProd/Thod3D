@@ -85,17 +85,36 @@ fn floor_target_and_axis_moves_keep_the_model_above_grid() -> Result<()> {
 }
 
 #[test]
-fn camera_stops_at_grid_and_reset_restores_default_view() -> Result<()> {
+fn camera_crosses_horizon_and_reset_restores_default_view() -> Result<()> {
     let mut p = Project::default();
     run(&mut p, "create_box", json!({"w":20,"d":10,"h":8}))?;
     let mut camera = Camera::default();
     let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(700., 500.));
     let yaw = camera.yaw;
-    camera.orbit(egui::vec2(15., 500.));
+    camera.orbit(egui::vec2(15., -100.), false);
     assert!(camera.yaw > yaw);
-    assert_eq!(camera.pitch, 0.);
-    camera.pan(rect, egui::vec2(20., -1000.));
-    assert!(camera.center[2] >= 0.);
+    assert!(camera.pitch > 0.);
+    camera.orbit(egui::vec2(0., -100.), true);
+    assert!((camera.pitch - Camera::default().pitch).abs() < 1e-6);
+    let anchor = camera.center;
+    let drag = egui::vec2(20., -100.);
+    camera.pan(rect, drag);
+    assert!(
+        camera
+            .project(rect, anchor)
+            .0
+            .distance(rect.center() + drag)
+            < 1e-3
+    );
+    for ortho in [false, true] {
+        camera.ortho = ortho;
+        let point = [15., 10., 0.];
+        let screen = camera.project(rect, point).0;
+        let picked = camera.bed_point(rect, screen).unwrap();
+        assert!(scene::sub(picked, point)
+            .iter()
+            .all(|delta| delta.abs() < 1e-3));
+    }
     camera.reset(&p);
     assert_eq!(camera.center, [10., 5., 4.]);
     assert_eq!(camera.pitch, Camera::default().pitch);
@@ -122,7 +141,7 @@ fn assembly_import_hide_move_and_export() -> Result<()> {
         .map(|part| (part.name.clone(), commands::world_mesh(part), part.color))
         .collect();
     parts[1].2 = Some([17, 120, 230]);
-    export3mf::write_3mf(&parts, &temp.path().join("source.3mf"))?;
+    export3mf::write_3mf(&parts, &temp.path().join("source.3mf"), commands::Units::Mm)?;
     let source = temp.path().join("source.3mf");
     let original = std::fs::read(&source)?;
     let mut project = Project::default();
@@ -285,6 +304,170 @@ fn obj_groups_ascii_stl_and_shells() -> Result<()> {
     m.add_box([0.; 3], [1.; 3], false, false);
     m.add_box([3.; 3], [4.; 3], false, false);
     assert_eq!(geometry::shells(&m).len(), 2);
+    Ok(())
+}
+
+#[test]
+fn profile_cuts_survive_rebuild_and_mesh_roundtrips() -> Result<()> {
+    let mut p = Project::default();
+    run(&mut p, "create_box", json!({"w":100,"d":65,"h":35}))?;
+    let temp = tempfile::tempdir()?;
+    let input = temp.path().join("body.stl");
+    run(&mut p, "export", json!({"path":input,"ids":[1]}))?;
+    let mut p = Project::default();
+    run(&mut p, "import", json!({"path":input}))?;
+    let volume = |p: &Project| -> Result<f64> { Ok(geometry::solid(&p.part(1)?.mesh)?.volume()) };
+    let original = volume(&p)?;
+    let calls = [
+        command(
+            "cut_profile",
+            json!({"id":1,"point":[25,20,35],"inward":[0,0,-1],"depth":null,
+            "cut":{"profile":{"shape":"ellipse","width":8,"height":8},"angle":0}}),
+        ),
+        command(
+            "cut_profile",
+            json!({"id":1,"point":[60,35,35],"inward":[0,0,-1],"depth":3,
+            "cut":{"profile":{"shape":"rectangle","width":10,"height":5,"radius":0},"angle":30}}),
+        ),
+    ];
+    let result = worker::preview(p.clone(), &calls, &temp.path().join("progress.txt"))?;
+    assert_eq!(volume(&p)?, original);
+    let expected_removed =
+        64. * 0.5 * 4_f64.powi(2) * (std::f64::consts::TAU / 64.).sin() * 35. + 150.;
+    assert!((original - volume(&result.project)? - expected_removed).abs() < 0.1);
+    assert_eq!(result.project.part(1)?.mesh.topology(), (0, 0, 0, 0));
+    p = result.project;
+    let project = temp.path().join("edited.thod3d");
+    run(&mut p, "set_units", json!({"units":"cm"}))?;
+    project_file::save(&project, &p)?;
+    let mut p = project_file::load(&project)?;
+    assert!(p.units == commands::Units::Cm);
+    assert_eq!(p.part(1)?.holes.len(), 2);
+    run(
+        &mut p,
+        "edit_profile_cut",
+        json!({"id":1,"index":1,"depth":6,
+        "cut":{"profile":{"shape":"rectangle","width":10,"height":5,"radius":0},"angle":30}}),
+    )?;
+    assert!((original - volume(&p)? - expected_removed - 150.).abs() < 0.1);
+    for (format, unit, scale) in [("stl", "mm", 1.), ("obj", "inch", 25.4), ("3mf", "cm", 1.)] {
+        let path = temp.path().join(format!("edited.{format}"));
+        run(
+            &mut p,
+            "export",
+            json!({"path":path,"ids":[1],"units":unit}),
+        )?;
+        let mut loaded = Project::default();
+        run(&mut loaded, "import", json!({"path":path,"scale":scale}))?;
+        let size = loaded.part(1)?.mesh.size();
+        assert!(scene::sub(size, [100., 65., 35.])
+            .iter()
+            .all(|n| n.abs() < 0.001));
+        assert!((volume(&loaded)? - volume(&p)?).abs() < 0.2);
+    }
+    Ok(())
+}
+
+#[test]
+fn torus_and_prism_intersection_and_planar_cleanup() -> Result<()> {
+    let mut p = Project::default();
+    run(&mut p, "create_torus", json!({"major":18,"minor":4}))?;
+    run(&mut p, "create_prism", json!({"r":12,"h":20,"sides":6}))?;
+    for part in &p.parts {
+        assert_eq!(part.mesh.topology(), (0, 0, 0, 0), "{}", part.name);
+    }
+    assert_eq!(p.part(1)?.mesh.size(), [44., 44., 8.]);
+    assert_eq!(p.part(1)?.mesh.bounds().0[2], 0.);
+    run(&mut p, "create_box", json!({"w":20,"d":20,"h":20}))?;
+    run(&mut p, "create_box", json!({"w":20,"d":20,"h":20}))?;
+    run(&mut p, "move_part", json!({"id":4,"dx":10}))?;
+    run(&mut p, "intersect_bodies", json!({"id":3,"tool":4}))?;
+    assert_eq!(p.part(3)?.mesh.size(), [10., 20., 20.]);
+    run(
+        &mut p,
+        "trim_by_plane",
+        json!({"id":3,"normal":[0,0,1],"offset":5,"keep_positive":false}),
+    )?;
+    assert_eq!(p.part(3)?.mesh.size(), [10., 20., 5.]);
+    Ok(())
+}
+
+#[test]
+fn surface_selection_and_layered_edits_preserve_the_source() -> Result<()> {
+    let mut p = Project::default();
+    run(&mut p, "create_box", json!({"w":100,"d":65,"h":35}))?;
+    let box_mesh = p.part(1)?.mesh.clone();
+    let top = box_mesh
+        .tris
+        .iter()
+        .position(|tri| tri.iter().all(|v| v[2] == 35.))
+        .unwrap();
+    let patch = surface::patch(p.part(1)?, top).unwrap();
+    assert_eq!(patch.triangles.len(), 2);
+    assert_eq!(patch.center, [50., 32.5, 35.]);
+    let temp = tempfile::tempdir()?;
+    let cut = command(
+        "cut_profile",
+        json!({"id":1,"point":[50,32.5,35],"inward":[0,0,-1],"depth":3,
+        "cut":{"profile":{"shape":"ellipse","width":8,"height":8},"angle":0}}),
+    );
+    let progress = temp.path().join("progress.txt");
+    let cut_result = worker::preview(p.clone(), &[cut], &progress)?;
+    assert!(std::sync::Arc::ptr_eq(&p.part(1)?.mesh, &box_mesh));
+    assert!(p.part(1)?.holes.is_empty());
+    p = cut_result.project;
+    let cut_volume = geometry::solid(&p.part(1)?.mesh)?.volume();
+    run(
+        &mut p,
+        "set_cut_layer",
+        json!({"id":1,"index":0,"enabled":false}),
+    )?;
+    assert!((geometry::solid(&p.part(1)?.mesh)?.volume() - 227500.).abs() < 0.01);
+    let document = temp.path().join("layers.thod3d");
+    project_file::save(&document, &p)?;
+    let mut p = project_file::load(&document)?;
+    assert!(!p.part(1)?.holes[0].enabled);
+    run(
+        &mut p,
+        "set_cut_layer",
+        json!({"id":1,"index":0,"enabled":true}),
+    )?;
+    assert!((geometry::solid(&p.part(1)?.mesh)?.volume() - cut_volume).abs() < 0.01);
+    let straight = surface::Knife {
+        face: commands::Face {
+            id: 1,
+            triangle: top,
+            point: patch.center,
+        },
+        center: patch.center,
+        inward: [0., 0., -1.],
+        depth: 6.,
+        angle: 0.,
+        azimuth: 0.,
+    };
+    for knife in [
+        surface::Knife {
+            angle: 24.,
+            azimuth: 40.,
+            ..straight
+        },
+        straight,
+    ] {
+        let call = knife.call(&p)?;
+        let preview = worker::preview(p.clone(), &[call], &progress)?;
+        assert!(p.part(1)?.visible);
+        assert_eq!(p.parts.len(), 1);
+        assert!(!preview.project.part(1)?.visible);
+        assert!(preview.project.part(1)?.holes[0].enabled);
+        assert_eq!(preview.project.parts.len(), 3);
+        let mut total = 0.;
+        for part in &preview.project.parts[1..] {
+            assert!(part.visible);
+            assert_eq!(part.mesh.topology(), (0, 0, 0, 0));
+            total += geometry::solid(&part.mesh)?.volume();
+        }
+        assert!((total - cut_volume).abs() < 0.1);
+    }
     Ok(())
 }
 

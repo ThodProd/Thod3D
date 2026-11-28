@@ -23,7 +23,7 @@ pub enum Job {
         prompt: String,
     },
     Download {
-        target: PathBuf,
+        model: crate::model_catalog::Model,
     },
     File {
         project: Project,
@@ -35,6 +35,16 @@ pub enum Job {
     },
     Open {
         path: PathBuf,
+    },
+    Save {
+        project: Project,
+        path: PathBuf,
+    },
+    Import {
+        project: Project,
+        path: PathBuf,
+        scale: f32,
+        center: bool,
     },
     Autosave {
         project: Project,
@@ -57,6 +67,8 @@ pub enum Output {
     Note(String),
     ExportCheck(Call, String),
     Open(Project, PathBuf),
+    Saved(PathBuf),
+    Imported(Preview, PathBuf),
     Autosaved,
 }
 pub fn preview(mut project: Project, calls: &[Call], progress: &Path) -> Result<Preview> {
@@ -125,10 +137,7 @@ pub fn run(dir: &Path) -> Result<()> {
                 let output = preview(project, &plan.commands, &progress)?;
                 Ok(Output::Inferred(plan, output))
             }
-            Job::Download { target } => {
-                ai::download(&target, &progress)?;
-                Ok(Output::Model(target))
-            }
+            Job::Download { model } => Ok(Output::Model(ai::download(model, &progress)?)),
             Job::File { mut project, call } => {
                 ensure!(
                     commands::effect(&call.name)? == Effect::File,
@@ -148,6 +157,25 @@ pub fn run(dir: &Path) -> Result<()> {
                 ))
             }
             Job::Open { path } => Ok(Output::Open(crate::project_file::load(&path)?, path)),
+            Job::Save { project, path } => {
+                crate::project_file::save(&path, &project)?;
+                Ok(Output::Saved(path))
+            }
+            Job::Import {
+                project,
+                path,
+                scale,
+                center,
+            } => {
+                let call = Call {
+                    name: "import".into(),
+                    args: serde_json::json!({"path":path,"scale":scale,"center":center}),
+                };
+                Ok(Output::Imported(
+                    preview(project, &[call], &progress)?,
+                    path,
+                ))
+            }
             Job::Autosave { project, target } => {
                 crate::project_file::save(&target, &project)?;
                 Ok(Output::Autosaved)

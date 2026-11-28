@@ -1,5 +1,5 @@
 //! Экспорт 3MF без внешних зависимостей: zip без сжатия (stored) + XML-модель в миллиметрах.
-use crate::model::Mesh;
+use crate::{commands::Units, model::Mesh};
 use std::collections::HashMap;
 
 use std::io::Write;
@@ -15,10 +15,17 @@ fn esc(s: &str) -> String {
 pub fn write_3mf(
     parts: &[(String, Mesh, Option<[u8; 3]>)],
     path: &std::path::Path,
+    units: Units,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(!parts.is_empty(), "нечего экспортировать");
     let mut res = String::new();
     let mut build = String::new();
+    let scale = f64::from(units.mm());
+    let unit = match units {
+        Units::Mm => "millimeter",
+        Units::Cm => "centimeter",
+        Units::Inch => "inch",
+    };
     for (i, (name, m, color)) in parts.iter().enumerate() {
         let id = i + 1;
         let mut idx: HashMap<(i64, i64, i64), usize> = HashMap::new();
@@ -35,7 +42,9 @@ pub fn write_3mf(
                 ix[k] = *idx.entry(key).or_insert_with(|| {
                     vs.push_str(&format!(
                         "<vertex x=\"{}\" y=\"{}\" z=\"{}\"/>",
-                        p[0], p[1], p[2]
+                        f64::from(p[0]) / scale,
+                        f64::from(p[1]) / scale,
+                        f64::from(p[2]) / scale
                     ));
                     n
                 });
@@ -59,7 +68,7 @@ pub fn write_3mf(
         build.push_str(&format!("<item objectid=\"{id}\"/>"));
     }
     let model = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\"><metadata name=\"Application\">Thod3D</metadata><resources>{res}</resources><build>{build}</build></model>"
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><model unit=\"{unit}\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\"><metadata name=\"Application\">Thod3D</metadata><resources>{res}</resources><build>{build}</build></model>"
     );
     let ct = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"model\" ContentType=\"application/vnd.ms-package.3dmanufacturing-3dmodel+xml\"/></Types>";
     let rels = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Target=\"/3D/3dmodel.model\" Id=\"rel0\" Type=\"http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel\"/></Relationships>";

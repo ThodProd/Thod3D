@@ -12,16 +12,24 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const MODEL_NAME: &str = "qwen2.5-1.5b-instruct-q4_k_m.gguf";
-pub const MODEL_SIZE: u64 = 1_117_320_736;
-const MODEL_SHA: &str = "6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e";
-const MODEL_URL: &str = "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/dd26da440ef0330c47919d1ecae0966d24022222/qwen2.5-1.5b-instruct-q4_k_m.gguf";
+const CONTEXT_SIZE: u32 = 12288;
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct Settings {
     pub disabled: bool,
     pub model: Option<PathBuf>,
     pub theme: Option<bool>,
+    #[serde(default)]
+    pub invert_orbit_y: bool,
+    #[serde(default)]
+    pub recent_projects: Vec<RecentFile>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct RecentFile {
+    pub path: PathBuf,
+    pub size: Option<crate::model::V3>,
+    pub modified: Option<std::time::SystemTime>,
 }
 impl Settings {
     pub fn model_path(&self) -> Option<PathBuf> {
@@ -32,12 +40,7 @@ impl Settings {
             .as_ref()
             .filter(|path| validate_model(path).is_ok())
             .cloned()
-            .or_else(|| {
-                let path = data.join("models").join(MODEL_NAME);
-                (path.metadata().is_ok_and(|m| m.len() == MODEL_SIZE)
-                    && validate_model(&path).is_ok())
-                .then_some(path)
-            })
+            .or_else(|| crate::model_catalog::Model::Standard.installed(data))
     }
     pub fn load() -> Self {
         std::fs::read(crate::project_file::data_dir().join("settings.json"))
@@ -65,18 +68,28 @@ pub fn validate_model(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn download(dest: &Path, progress: &Path) -> Result<()> {
+pub fn download(model: crate::model_catalog::Model, progress: &Path) -> Result<PathBuf> {
+    let data = crate::project_file::data_dir();
+    let spec = model.spec();
+    let dest = model.path(&data);
+    if let Some(path) = model.installed(&data) {
+        return Ok(path);
+    }
     let dir = dest
         .parent()
         .context("Не удалось определить папку модели")?;
     fs::create_dir_all(dir)?;
     let partial = dest.with_extension("gguf.part");
     let mut offset = fs::metadata(&partial).map(|m| m.len()).unwrap_or_default();
-    if offset > MODEL_SIZE {
+    if offset > spec.bytes {
         offset = 0;
     }
-    if offset < MODEL_SIZE {
-        let mut request = ureq::get(MODEL_URL);
+    if offset < spec.bytes {
+        ensure!(
+            crate::model_catalog::disk_available(dir)? >= spec.bytes - offset,
+            "На диске недостаточно места для модели"
+        );
+        let mut request = ureq::get(spec.url);
         if offset > 0 {
             request = request.header("Range", format!("bytes={offset}-"));
         }
@@ -85,6 +98,10 @@ pub fn download(dest: &Path, progress: &Path) -> Result<()> {
             .context("Не удалось скачать модель с Hugging Face")?;
         if response.status() != 206 {
             offset = 0;
+            ensure!(
+                crate::model_catalog::disk_available(dir)? >= spec.bytes,
+                "Сервер начал полную загрузку. На диске недостаточно места"
+            );
         }
         if offset > 0 {
             let expected = format!("bytes {offset}-");
@@ -113,14 +130,14 @@ pub fn download(dest: &Path, progress: &Path) -> Result<()> {
                 break;
             }
             offset += n as u64;
-            ensure!(offset <= MODEL_SIZE, "Модель больше ожидаемого размера");
+            ensure!(offset <= spec.bytes, "Модель больше ожидаемого размера");
             file.write_all(&buffer[..n])?;
             if offset >= next_report {
                 let _ = fs::write(
                     progress,
                     format!(
                         "Загрузка модели — {:.1}%",
-                        100. * offset as f64 / MODEL_SIZE as f64
+                        100. * offset as f64 / spec.bytes as f64
                     ),
                 );
                 next_report = offset + 1024 * 1024;
@@ -129,19 +146,23 @@ pub fn download(dest: &Path, progress: &Path) -> Result<()> {
         file.sync_all()?;
     }
     ensure!(
-        offset == MODEL_SIZE,
+        offset == spec.bytes,
         "Файл скачан частично. Нажмите «Скачать», чтобы продолжить"
     );
     let _ = fs::write(progress, "Проверка SHA-256 модели");
     let mut hasher = Sha256::new();
     std::io::copy(&mut fs::File::open(&partial)?, &mut hasher)?;
     let hash = format!("{:x}", hasher.finalize());
-    if hash != MODEL_SHA {
+    if hash != spec.sha256 {
         fs::remove_file(&partial)?;
         bail!("Проверка SHA-256 не прошла. Скачайте модель заново");
     }
-    fs::rename(partial, dest)?;
-    Ok(())
+    if dest.exists() {
+        ensure!(!dest.is_dir(), "Путь модели занят папкой");
+        fs::remove_file(&dest)?;
+    }
+    fs::rename(partial, &dest)?;
+    Ok(dest)
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -249,7 +270,7 @@ pub fn plan(model: &Path, p: &Project, prompt: &str, progress: &Path) -> Result<
                 "--port",
                 &port.to_string(),
                 "--ctx-size",
-                "12288",
+                &CONTEXT_SIZE.to_string(),
                 "--parallel",
                 "1",
                 "--n-gpu-layers",

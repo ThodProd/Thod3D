@@ -28,7 +28,24 @@ pub fn save(path: &Path, project: &Project) -> Result<()> {
         .unwrap_or(Path::new("."));
     fs::create_dir_all(folder)?;
     let mut temp = tempfile::NamedTempFile::new_in(folder)?;
-    serde_json::to_writer(temp.as_file_mut(), &Document { schema: 1, project })?;
+    let schema = if project.parts.iter().any(|part| {
+        matches!(
+            part.kind,
+            crate::model::Kind::Torus { .. }
+                | crate::model::Kind::Sphere {
+                    segments: Some(_),
+                    ..
+                }
+        ) || part
+            .holes
+            .iter()
+            .any(|hole| hole.profile.is_some() || !hole.enabled)
+    }) {
+        2
+    } else {
+        1
+    };
+    serde_json::to_writer(temp.as_file_mut(), &Document { schema, project })?;
     temp.as_file().sync_all()?;
     temp.persist(path)
         .context("Не удалось заменить файл проекта")?;
@@ -40,7 +57,7 @@ pub fn load(path: &Path) -> Result<Project> {
         serde_json::from_reader(std::io::BufReader::new(fs::File::open(path)?))?;
     if let Some(schema) = raw.get("schema") {
         ensure!(
-            schema.as_u64() == Some(1),
+            matches!(schema.as_u64(), Some(1 | 2)),
             "Эта версия формата проекта не поддерживается"
         );
         raw = raw

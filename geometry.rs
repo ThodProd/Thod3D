@@ -12,6 +12,184 @@ pub struct Hole {
     pub depth: Option<f32>,
     #[serde(default = "crate::model::identity_xf")]
     pub frame: crate::model::M3,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<ProfileCut>,
+    #[serde(default = "enabled_by_default")]
+    pub enabled: bool,
+}
+
+fn enabled_by_default() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "shape", rename_all = "snake_case")]
+pub enum Profile {
+    Ellipse {
+        width: f32,
+        height: f32,
+    },
+    Rectangle {
+        width: f32,
+        height: f32,
+        radius: f32,
+    },
+    Polygon {
+        points: Vec<[f64; 2]>,
+    },
+}
+
+impl Profile {
+    pub fn contour(&self) -> Result<Vec<[f64; 2]>> {
+        let dimensions = |width: f32, height: f32| {
+            ensure!(
+                [width, height]
+                    .into_iter()
+                    .all(|v| (0.0001..=1e6).contains(&v)),
+                "Введите положительные размеры профиля"
+            );
+            Ok((f64::from(width) / 2., f64::from(height) / 2.))
+        };
+        Ok(match self {
+            Self::Ellipse { width, height } => {
+                let (x, y) = dimensions(*width, *height)?;
+                (0..64)
+                    .map(|i| {
+                        let (sin, cos) = (f64::from(i) * std::f64::consts::TAU / 64.).sin_cos();
+                        [x * cos, y * sin]
+                    })
+                    .collect()
+            }
+            Self::Rectangle {
+                width,
+                height,
+                radius,
+            } => {
+                let (x, y) = dimensions(*width, *height)?;
+                let r = f64::from(*radius);
+                ensure!(
+                    (0. ..=x.min(y)).contains(&r),
+                    "Радиус превышает половину стороны выреза"
+                );
+                if r == 0. {
+                    vec![[x, y], [-x, y], [-x, -y], [x, -y]]
+                } else {
+                    [
+                        [x - r, y - r],
+                        [r - x, y - r],
+                        [r - x, r - y],
+                        [x - r, r - y],
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .flat_map(|(corner, [cx, cy])| {
+                        (0..=16).map(move |step| {
+                            let angle = (corner as f64 + f64::from(step) / 16.)
+                                * std::f64::consts::FRAC_PI_2;
+                            [cx + r * angle.cos(), cy + r * angle.sin()]
+                        })
+                    })
+                    .collect()
+                }
+            }
+            Self::Polygon { points } => {
+                let area: f64 = points
+                    .iter()
+                    .zip(points.iter().cycle().skip(1))
+                    .map(|(a, b)| a[0] * b[1] - a[1] * b[0])
+                    .sum();
+                ensure!(
+                    (3..=1024).contains(&points.len())
+                        && points
+                            .iter()
+                            .flatten()
+                            .all(|x| x.is_finite() && x.abs() <= 1e6)
+                        && area.abs() > 1e-8,
+                    "Нужен замкнутый контур из 3–1024 точек ненулевой площади"
+                );
+                let mut points = points.clone();
+                if area < 0. {
+                    points.reverse();
+                }
+                points
+            }
+        })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ProfileCut {
+    pub profile: Profile,
+    #[serde(default)]
+    pub angle: f32,
+}
+
+pub fn cut_axes(inward: V3, angle: f32) -> Result<[V3; 3]> {
+    ensure!(angle.is_finite(), "Некорректный угол");
+    let axis = unit(inward)?;
+    let seed = if axis[2].abs() > 0.9 {
+        [0., 1., 0.]
+    } else {
+        [0., 0., 1.]
+    };
+    let u = unit(cross(seed, axis))?;
+    let v = cross(axis, u);
+    let (s, c) = angle.to_radians().sin_cos();
+    Ok([
+        std::array::from_fn(|i| c * u[i] + s * v[i]),
+        std::array::from_fn(|i| c * v[i] - s * u[i]),
+        axis,
+    ])
+}
+
+pub fn cut_range(input: &Mesh, point: V3, axis: V3, depth: Option<f32>) -> Result<(f32, f32)> {
+    ensure!(
+        point.into_iter().all(f32::is_finite),
+        "Некорректный центр выреза"
+    );
+    let [lo, hi] = [input.bounds().0, input.bounds().1];
+    let (mut start, mut end) = (0_f32, 0_f32);
+    for corner in 0..8 {
+        let vertex = std::array::from_fn(|i| if corner & (1 << i) == 0 { lo[i] } else { hi[i] });
+        let projection = dot(crate::scene::sub(vertex, point), axis);
+        start = start.min(projection);
+        end = end.max(projection);
+    }
+    if let Some(depth) = depth {
+        ensure!(
+            depth.is_finite() && depth > 0.,
+            "Глубина должна быть положительной"
+        );
+        return Ok((-0.05, depth));
+    }
+    Ok((start - 0.05, end + 0.05))
+}
+
+pub fn cut_profile(
+    input: &Mesh,
+    point: V3,
+    inward: V3,
+    depth: Option<f32>,
+    cut: &ProfileCut,
+) -> Result<Mesh> {
+    let [u, v, axis] = cut_axes(inward, cut.angle)?;
+    let (start, end) = cut_range(input, point, axis, depth)?;
+    let contour = cut.profile.contour()?;
+    let origin: V3 = std::array::from_fn(|i| point[i] + axis[i] * start);
+    let tool = CrossSection::from_polygons(&[contour])
+        .extrude(f64::from(end - start))
+        .transform(&std::array::from_fn(|i| {
+            f64::from([u, v, axis, origin][i / 3][i % 3])
+        }));
+    tool.status()?;
+    let base = solid(input)?;
+    let result = base.difference(&tool);
+    result.status()?;
+    ensure!(
+        result.volume() < base.volume() - 1e-5,
+        "Вырез не пересекает выбранную деталь"
+    );
+    mesh(&result)
 }
 
 pub fn vertex_key(p: V3) -> [i64; 3] {
@@ -97,6 +275,9 @@ pub fn unit(v: V3) -> Result<V3> {
 }
 
 pub fn drill(input: &Mesh, hole: &Hole) -> Result<Mesh> {
+    if let Some(profile) = &hole.profile {
+        return cut_profile(input, hole.point, hole.inward, hole.depth, profile);
+    }
     ensure!(
         hole.diameter.is_finite() && hole.diameter > 0.,
         "Диаметр должен быть положительным"
@@ -154,72 +335,6 @@ pub fn drill(input: &Mesh, hole: &Hole) -> Result<Mesh> {
     ensure!(
         out.volume() < base.volume() - 1e-5,
         "Отверстие не пересекает выбранную деталь"
-    );
-    mesh(&out)
-}
-
-/// Прямоугольный вырез width × height мм вокруг точки грани; inward — внутрь детали.
-pub fn pocket(
-    input: &Mesh,
-    point: V3,
-    inward: V3,
-    width: f32,
-    height: f32,
-    depth: Option<f32>,
-) -> Result<Mesh> {
-    ensure!(
-        width.is_finite() && width > 0. && height.is_finite() && height > 0.,
-        "Ширина и высота выреза должны быть положительными"
-    );
-    let axis = unit(inward)?;
-    // Для верхних и нижних граней ширина идёт вдоль X, для стенок — по горизонтали.
-    let u = unit(cross(
-        if axis[2].abs() > 0.9 {
-            [0., 1., 0.]
-        } else {
-            [0., 0., 1.]
-        },
-        axis,
-    ))?;
-    let v = cross(axis, u);
-    let [lo, hi] = [input.bounds().0, input.bounds().1];
-    let reach = (0..8)
-        .map(|i| {
-            dot(
-                std::array::from_fn(|k| (if i & (1 << k) == 0 { lo[k] } else { hi[k] }) - point[k]),
-                axis,
-            )
-        })
-        .collect::<Vec<_>>();
-    let (start, end) = match depth {
-        Some(d) => {
-            ensure!(d.is_finite() && d > 0., "Глубина должна быть положительной");
-            (-0.05, d)
-        }
-        None => (
-            reach.iter().fold(0., |a, b| b.min(a)) - 0.05,
-            reach.iter().fold(0., |a, b| b.max(a)) + 0.05,
-        ),
-    };
-    let mut tool = Mesh::default();
-    tool.add_box(
-        [-width / 2., -height / 2., start],
-        [width / 2., height / 2., end],
-        false,
-        false,
-    );
-    for tri in &mut tool.tris {
-        for p in tri.iter_mut() {
-            let [x, y, z] = *p;
-            *p = std::array::from_fn(|i| point[i] + u[i] * x + v[i] * y + axis[i] * z);
-        }
-    }
-    let base = solid(input)?;
-    let out = base.difference(&solid(&tool)?);
-    out.status()?;
-    ensure!(
-        out.volume() < base.volume() - 1e-5,
-        "Вырез не пересекает выбранную деталь"
     );
     mesh(&out)
 }
