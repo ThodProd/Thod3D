@@ -104,7 +104,7 @@ impl Renderer {
         let parts: Vec<_> = project
             .parts
             .iter()
-            .filter(|p| p.visible)
+            .filter(|p| project.is_visible(p))
             .map(|p| {
                 let color = if project.selection.contains(&p.id) {
                     theme.accent

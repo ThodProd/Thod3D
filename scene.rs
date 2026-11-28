@@ -109,7 +109,9 @@ impl Camera {
         let mut lower = [f32::INFINITY; 3];
         let mut upper = [f32::NEG_INFINITY; 3];
         for p in &project.parts {
-            if (selection && project.selection.contains(&p.id)) || (!selection && p.visible) {
+            if (selection && project.selection.contains(&p.id))
+                || (!selection && project.is_visible(p))
+            {
                 let (lo, hi) = p.mesh.bounds();
                 for i in 0..3 {
                     lower[i] = lower[i].min(lo[i] + p.pos[i]);
@@ -126,6 +128,9 @@ impl Camera {
     }
 }
 pub fn triangle_depth(origin: V3, ray: V3, tri: [V3; 3]) -> Option<f32> {
+    triangle_depth_after(origin, ray, tri, 0.01)
+}
+pub fn triangle_depth_after(origin: V3, ray: V3, tri: [V3; 3], minimum: f32) -> Option<f32> {
     let a = sub(tri[1], tri[0]);
     let b = sub(tri[2], tri[0]);
     let h = cross(ray, b);
@@ -138,13 +143,13 @@ pub fn triangle_depth(origin: V3, ray: V3, tri: [V3; 3]) -> Option<f32> {
     let q = cross(s, a);
     let v = dot(ray, q) / det;
     let d = dot(b, q) / det;
-    (u >= 0. && v >= 0. && u + v <= 1. && d > 0.01).then_some(d)
+    (u >= -1e-6 && v >= -1e-6 && u + v <= 1. + 1e-6 && d > minimum).then_some(d)
 }
 pub fn pick(camera: &Camera, rect: Rect, mouse: Pos2, project: &Project) -> Option<Face> {
     let (origin, ray) = camera.ray(rect, mouse);
     let mut hit = None;
     let mut nearest = f32::INFINITY;
-    for part in project.parts.iter().filter(|p| p.visible) {
+    for part in project.parts.iter().filter(|p| project.is_visible(p)) {
         let local = sub(origin, part.pos);
         for (triangle, &tri) in part.mesh.tris.iter().enumerate() {
             if let Some(d) = triangle_depth(local, ray, tri).filter(|&d| d < nearest) {
@@ -258,7 +263,7 @@ pub fn draw(
         );
     } else {
         let mut faces = Vec::new();
-        for p in project.parts.iter().filter(|p| p.visible) {
+        for p in project.parts.iter().filter(|p| project.is_visible(p)) {
             let selected = project.selection.contains(&p.id);
             let hovered = hit.is_some_and(|h| h.id == p.id);
             let base = if selected {
@@ -307,7 +312,7 @@ pub fn draw(
     }
     if let Some(f) = project.face {
         if let Ok(p) = project.part(f.id) {
-            if p.visible {
+            if project.is_visible(p) {
                 let px = camera.project(rect, add(f.point, p.pos)).0;
                 painter.circle_filled(px, 4., Color32::from_rgb(245, 182, 78));
                 painter.circle_stroke(px, 6., Stroke::new(1.0_f32, theme.text));

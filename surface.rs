@@ -9,6 +9,37 @@ pub struct Patch {
     pub mesh: Arc<Mesh>,
     pub triangles: Vec<usize>,
     pub center: V3,
+    pub boundary: Vec<[V3; 2]>,
+}
+
+impl Patch {
+    pub fn anchor(&self, inward: V3) -> V3 {
+        if self.triangles.iter().any(|&i| {
+            scene::triangle_depth_after(
+                scene::sub(self.center, scene::scale(inward, 1.)),
+                inward,
+                self.mesh.tris[i],
+                0.,
+            )
+            .is_some()
+        }) {
+            return self.center;
+        }
+        self.triangles
+            .iter()
+            .map(|&i| self.mesh.tris[i])
+            .max_by(|a, b| {
+                let area = |tri: &[V3; 3]| {
+                    let cross =
+                        geometry::cross(scene::sub(tri[1], tri[0]), scene::sub(tri[2], tri[0]));
+                    geometry::dot(cross, cross)
+                };
+                area(a).total_cmp(&area(b))
+            })
+            .map_or(self.center, |tri| {
+                scene::scale(scene::add(scene::add(tri[0], tri[1]), tri[2]), 1. / 3.)
+            })
+    }
 }
 
 pub struct Knife {
@@ -42,7 +73,10 @@ impl Knife {
         project: &crate::commands::Project,
     ) -> anyhow::Result<crate::commands::Call> {
         let part = project.part(self.face.id)?;
-        anyhow::ensure!(part.visible && !part.locked, "Деталь недоступна");
+        anyhow::ensure!(
+            project.is_visible(part) && !part.locked,
+            "Деталь недоступна"
+        );
         let (center, normal) = self.plane(part)?;
         Ok(crate::command(
             "separate_face",
@@ -192,60 +226,114 @@ fn section_segment(triangle: [V3; 3], center: V3, normal: V3) -> Option<[V3; 2]>
     points.try_into().ok()
 }
 
-pub fn patch(part: &Part, triangle: usize) -> Option<Patch> {
-    use std::collections::{HashMap, HashSet};
-    let triangles = &part.mesh.tris;
-    let origin = triangles.get(triangle)?[0];
-    let [u, v, n] = geometry::cut_axes(normal(triangles.get(triangle)?), 0.).ok()?;
-    let mut edges = HashMap::<_, Vec<usize>>::new();
-    let keys = |tri: &[V3; 3]| {
-        let ids = tri.map(geometry::vertex_key);
-        std::array::from_fn::<_, 3, _>(|i| {
-            let mut edge = [ids[i], ids[(i + 1) % 3]];
-            edge.sort_unstable();
-            edge
-        })
-    };
-    for (i, tri) in triangles.iter().enumerate() {
-        if geometry::dot(normal(tri), n).abs() >= 0.9999
-            && tri
-                .iter()
-                .all(|&p| geometry::dot(scene::sub(p, origin), n).abs() < 0.001)
-        {
-            for edge in keys(tri) {
-                edges.entry(edge).or_default().push(i);
-            }
-        }
-    }
-    let mut seen = HashSet::new();
-    let mut pending = vec![triangle];
-    let mut min = [f32::INFINITY; 2];
-    let mut max = [f32::NEG_INFINITY; 2];
-    while let Some(id) = pending.pop() {
-        if !seen.insert(id) {
-            continue;
-        }
-        let tri = &triangles[id];
-        for &p in tri {
-            let rel = scene::sub(p, origin);
-            for (i, tangent) in [u, v].into_iter().enumerate() {
-                let value = geometry::dot(rel, tangent);
-                min[i] = min[i].min(value);
-                max[i] = max[i].max(value);
-            }
-        }
-        for edge in keys(tri) {
-            if let Some(neighbors) = edges.remove(&edge) {
-                pending.extend(neighbors);
-            }
-        }
-    }
-    let [x, y] = std::array::from_fn(|i| (min[i] + max[i]) * 0.5);
-    let mut triangles: Vec<_> = seen.into_iter().collect();
-    triangles.sort_unstable();
-    Some(Patch {
-        mesh: part.mesh.clone(),
-        triangles,
-        center: std::array::from_fn(|i| origin[i] + x * u[i] + y * v[i]),
+type Edge = [[i64; 3]; 2];
+
+fn edges(triangle: &[V3; 3]) -> [Edge; 3] {
+    let vertices = triangle.map(geometry::vertex_key);
+    std::array::from_fn(|i| {
+        let mut edge = [vertices[i], vertices[(i + 1) % 3]];
+        edge.sort_unstable();
+        edge
     })
+}
+
+pub struct Topology<'a> {
+    part: &'a Part,
+    normals: Vec<V3>,
+    adjacency: std::collections::HashMap<Edge, Vec<usize>>,
+}
+
+impl<'a> Topology<'a> {
+    pub fn new(part: &'a Part) -> Self {
+        let mut adjacency = std::collections::HashMap::<_, Vec<_>>::new();
+        let normals = part
+            .mesh
+            .tris
+            .iter()
+            .enumerate()
+            .map(|(i, triangle)| {
+                for edge in edges(triangle) {
+                    adjacency.entry(edge).or_default().push(i);
+                }
+                normal(triangle)
+            })
+            .collect();
+        Self {
+            part,
+            normals,
+            adjacency,
+        }
+    }
+
+    pub fn connected(&self, seed: usize) -> std::collections::HashSet<usize> {
+        let mut seen = std::collections::HashSet::new();
+        let mut pending = vec![seed];
+        while let Some(i) = pending.pop() {
+            if seen.insert(i) {
+                pending.extend(
+                    edges(&self.part.mesh.tris[i])
+                        .iter()
+                        .flat_map(|edge| &self.adjacency[edge])
+                        .copied(),
+                );
+            }
+        }
+        seen
+    }
+
+    pub fn patch(&self, triangle: usize) -> Option<Patch> {
+        let triangles = &self.part.mesh.tris;
+        let origin = triangles.get(triangle)?[0];
+        let [u, v, n] = geometry::cut_axes(self.normals[triangle], 0.).ok()?;
+        let same_plane = |i: usize| {
+            geometry::dot(self.normals[i], n) >= 0.9999
+                && triangles[i]
+                    .iter()
+                    .all(|&p| geometry::dot(scene::sub(p, origin), n).abs() < 0.001)
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut pending = vec![triangle];
+        let mut min = [f32::INFINITY; 2];
+        let mut max = [f32::NEG_INFINITY; 2];
+        let mut boundary = Vec::new();
+        while let Some(id) = pending.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let tri = &triangles[id];
+            for &p in tri {
+                let rel = scene::sub(p, origin);
+                for (i, tangent) in [u, v].into_iter().enumerate() {
+                    let value = geometry::dot(rel, tangent);
+                    min[i] = min[i].min(value);
+                    max[i] = max[i].max(value);
+                }
+            }
+            for (i, edge) in edges(tri).into_iter().enumerate() {
+                let mut boundary_edge = true;
+                for &neighbor in &self.adjacency[&edge] {
+                    if neighbor != id && same_plane(neighbor) {
+                        pending.push(neighbor);
+                        boundary_edge = false;
+                    }
+                }
+                if boundary_edge {
+                    boundary.push([tri[i], tri[(i + 1) % 3]]);
+                }
+            }
+        }
+        let [x, y] = std::array::from_fn(|i| (min[i] + max[i]) * 0.5);
+        let mut triangles: Vec<_> = seen.into_iter().collect();
+        triangles.sort_unstable();
+        Some(Patch {
+            mesh: self.part.mesh.clone(),
+            triangles,
+            boundary,
+            center: std::array::from_fn(|i| origin[i] + x * u[i] + y * v[i]),
+        })
+    }
+}
+
+pub fn patch(part: &Part, triangle: usize) -> Option<Patch> {
+    Topology::new(part).patch(triangle)
 }

@@ -16,6 +16,8 @@ pub struct Hole {
     pub profile: Option<ProfileCut>,
     #[serde(default = "enabled_by_default")]
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror_peer: Option<usize>,
 }
 
 impl Hole {
@@ -136,6 +138,19 @@ pub struct ProfileCut {
     pub pull: Option<Pull>,
 }
 
+impl ProfileCut {
+    pub fn reflected(&self, angle: f32) -> Self {
+        let mut cut = self.clone();
+        cut.angle = angle;
+        if let Profile::Polygon { points } = &mut cut.profile {
+            for point in points {
+                point[1] = -point[1];
+            }
+        }
+        cut
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Pull {
     pub distance: f32,
@@ -184,6 +199,152 @@ pub fn cut_range(input: &Mesh, point: V3, axis: V3, depth: Option<f32>) -> Resul
         return Ok((-0.05, depth));
     }
     Ok((start - 0.05, end + 0.05))
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum CutLimit {
+    RemainingMm(f32),
+    RemainingPercent(f32),
+    ToOpposite,
+}
+
+impl CutLimit {
+    pub fn resolve(
+        self,
+        input: std::sync::Arc<Mesh>,
+        point: V3,
+        inward: V3,
+        cut: &ProfileCut,
+    ) -> Result<f32> {
+        use crate::scene::{add, scale};
+        ensure!(
+            cut.pull.is_none(),
+            "Ограничение глубины применяется только к вырезу"
+        );
+        let reserve = match self {
+            Self::RemainingMm(mm) => {
+                ensure!(
+                    mm.is_finite() && mm > 0.,
+                    "Остаток в мм должен быть положительным"
+                );
+                mm
+            }
+            Self::RemainingPercent(percent) => {
+                ensure!(
+                    percent > 0. && percent < 100.,
+                    "Остаток должен быть между 0 и 100%"
+                );
+                percent
+            }
+            Self::ToOpposite => 0.,
+        };
+        let [u, v, axis] = cut_axes(inward, cut.angle)?;
+        let contour = cut.profile.contour()?;
+        let index = crate::intersection::RayIndex::new(input.clone());
+        let mut minimum = f32::INFINITY;
+        let mut maximum = 0_f32;
+        const BIAS: f32 = 0.0001;
+        // Validate entry across the footprint before using any measured exit.
+        let interior = std::iter::once([0., 0.]).filter(|&point| inside_profile(point, &contour));
+        for [x, y] in interior.chain(contour.iter().enumerate().flat_map(|(i, &[x, y])| {
+            let [nx, ny] = contour[(i + 1) % contour.len()];
+            [[x, y], [(x + nx) * 0.5, (y + ny) * 0.5]]
+        })) {
+            let sample = add(point, add(scale(u, x as f32), scale(v, y as f32)));
+            let origin = add(sample, scale(axis, BIAS));
+            let mut entry = f32::INFINITY;
+            index.hit_after(origin, scale(axis, -1.), 0., &mut entry);
+            ensure!(
+                (entry - BIAS).abs() <= BIAS,
+                "Профиль выходит за пределы начальной поверхности"
+            );
+            let mut exit = f32::INFINITY;
+            index.hit_after(origin, axis, 0., &mut exit);
+            ensure!(
+                exit.is_finite(),
+                "Под профилем не найдена противоположная поверхность"
+            );
+            minimum = minimum.min(exit + BIAS);
+            maximum = maximum.max(exit + BIAS);
+        }
+        if !matches!(self, Self::ToOpposite) {
+            // On each exit triangle, axial distance is affine in the plane of
+            // the profile. The closest point is at a clipped triangle vertex.
+            minimum = minimum.min(closest_exit(&input, point, [u, v, axis], &contour));
+        }
+        let depth = match self {
+            Self::RemainingMm(_) => minimum - reserve,
+            Self::RemainingPercent(_) => minimum * (1. - reserve / 100.),
+            Self::ToOpposite => maximum + BIAS,
+        };
+        ensure!(
+            depth > BIAS,
+            "Заданный остаток превышает доступную толщину материала"
+        );
+        Ok(depth)
+    }
+}
+
+fn inside_profile([x, y]: [f64; 2], contour: &[[f64; 2]]) -> bool {
+    contour.iter().zip(contour.iter().cycle().skip(1)).fold(
+        false,
+        |inside, (&[ax, ay], &[bx, by])| {
+            inside ^ ((ay > y) != (by > y) && x < (bx - ax) * (y - ay) / (by - ay) + ax)
+        },
+    )
+}
+
+fn closest_exit(input: &Mesh, point: V3, basis: [V3; 3], contour: &[[f64; 2]]) -> f32 {
+    let [u, v, axis] = basis;
+    let project = |vertex| {
+        let local = crate::scene::sub(vertex, point);
+        [u, v, axis].map(|direction| f64::from(dot(local, direction)))
+    };
+    let cross2 = |[ax, ay]: [f64; 2], [bx, by]: [f64; 2]| ax * by - ay * bx;
+    let bounds = [0, 1].map(|axis| {
+        contour
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), point| {
+                (lo.min(point[axis]), hi.max(point[axis]))
+            })
+    });
+    let mut nearest = f64::INFINITY;
+    for tri in &input.tris {
+        if dot(crate::model::normal(tri), axis) <= 1e-6 {
+            continue;
+        }
+        let projected = tri.map(project);
+        if bounds.iter().enumerate().any(|(axis, &(lo, hi))| {
+            projected.iter().all(|p| p[axis] < lo) || projected.iter().all(|p| p[axis] > hi)
+        }) {
+            continue;
+        }
+        for (i, &[x, y, z]) in projected.iter().enumerate() {
+            if z > 0. && inside_profile([x, y], contour) {
+                nearest = nearest.min(z);
+            }
+            let [tx, ty, tz] = projected[(i + 1) % 3];
+            let direction = [tx - x, ty - y];
+            for (&[ax, ay], &[bx, by]) in contour.iter().zip(contour.iter().cycle().skip(1)) {
+                let edge = [bx - ax, by - ay];
+                let det = cross2(direction, edge);
+                if det.abs() < 1e-10 {
+                    continue;
+                }
+                let delta = [ax - x, ay - y];
+                let p = cross2(delta, edge) / det;
+                let q = cross2(delta, direction) / det;
+                if (0. ..=1.).contains(&p) && (0. ..=1.).contains(&q) {
+                    let depth = z + p * (tz - z);
+                    if depth > 0. {
+                        nearest = nearest.min(depth);
+                    }
+                }
+            }
+        }
+    }
+    nearest as f32
 }
 
 pub fn cut_profile(

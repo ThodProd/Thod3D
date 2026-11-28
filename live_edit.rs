@@ -22,7 +22,7 @@ pub struct LiveEdit {
 impl Default for LiveEdit {
     fn default() -> Self {
         Self {
-            visible: false,
+            visible: true,
             commit: false,
             requested: Vec::new(),
             generation: 0,
@@ -47,7 +47,12 @@ impl LiveEdit {
         self.visible
             .then_some(self.result.as_ref())
             .flatten()
+            .filter(|(generation, _)| *generation == self.generation)
             .map(|(_, result)| &result.project)
+    }
+
+    pub fn ready(&self) -> bool {
+        self.project().is_some()
     }
 
     pub fn calculating(&self) -> bool {
@@ -71,9 +76,9 @@ impl LiveEdit {
             self.due = Instant::now() + Duration::from_millis(160);
             self.requested = calls;
             self.error = None;
+            self.commit = false;
             if self.requested.is_empty() {
                 self.result = None;
-                self.commit = false;
             }
         }
         if let Some((generation, task)) = &self.task {

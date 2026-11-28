@@ -1,5 +1,5 @@
 use crate::{
-    commands::{Project, Units},
+    commands::{Face, Project, Units},
     geometry::{cut_axes, dot, Profile},
     intersection::RayIndex,
     model::{mat_inverse, mat_mul, mat_vec, normal, Kind, Mesh, Part, V3},
@@ -10,66 +10,126 @@ use crate::{
 use eframe::egui::{self, Align2, FontId, Pos2, Rect, Stroke};
 use std::{collections::HashMap, sync::Arc};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Mode {
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum Mode {
     Visible,
     Object,
     Face,
     Radii,
     Distances,
+    Thickness,
 }
 
+#[derive(Default)]
 pub struct Dimensions {
-    pub enabled: bool,
-    mode: Mode,
-    sizes: bool,
-    features: bool,
-    distances: bool,
-    font: f32,
+    pub options: Options,
     index: HashMap<usize, RayIndex>,
 }
 
-impl Default for Dimensions {
+#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Options {
+    pub enabled: bool,
+    mode: Mode,
+    axes: [bool; 3],
+    face_sizes: bool,
+    edges: bool,
+    angles: bool,
+    coordinates: bool,
+    object_distance: bool,
+    face_distance: bool,
+    face_thickness: bool,
+    wall: bool,
+    remaining: bool,
+    diameters: bool,
+    profile_size: bool,
+    radii: bool,
+    depth: bool,
+    sides: bool,
+    spacing: bool,
+    distances: bool,
+    font: f32,
+}
+
+impl Default for Options {
     fn default() -> Self {
         Self {
             enabled: false,
             mode: Mode::Visible,
-            sizes: true,
-            features: true,
+            axes: [true; 3],
+            face_sizes: true,
+            edges: false,
+            angles: true,
+            coordinates: false,
+            object_distance: false,
+            face_distance: true,
+            face_thickness: true,
+            wall: true,
+            remaining: true,
+            diameters: true,
+            profile_size: true,
+            radii: true,
+            depth: true,
+            sides: true,
+            spacing: true,
             distances: true,
             font: 12.,
-            index: HashMap::new(),
         }
     }
 }
 
 impl Dimensions {
     pub fn controls(&mut self, ui: &mut egui::Ui) {
-        ui.toggle_value(&mut self.enabled, "Показать размеры");
-        ui.add_enabled_ui(self.enabled, |ui| {
-            ui.menu_button("…", |ui| {
-                for (mode, title) in [
-                    (Mode::Visible, "Все видимые"),
-                    (Mode::Object, "Выбранная деталь"),
-                    (Mode::Face, "Выбранная поверхность"),
-                    (Mode::Radii, "Отверстия и радиусы"),
-                    (Mode::Distances, "Расстояния"),
-                ] {
-                    ui.selectable_value(&mut self.mode, mode, title);
-                }
-                ui.separator();
-                ui.checkbox(&mut self.sizes, "Габариты и стенки");
-                ui.checkbox(&mut self.features, "Отверстия, профили и радиусы");
-                ui.checkbox(&mut self.distances, "Расстояния");
-                ui.add(
-                    egui::DragValue::new(&mut self.font)
-                        .range(9. ..=22.)
-                        .prefix("Подписи "),
-                );
-            })
-            .response
-            .on_hover_text("Настройки размеров");
+        let options = &mut self.options;
+        ui.toggle_value(&mut options.enabled, "Показать размеры");
+        for (mode, title) in [
+            (Mode::Visible, "Все видимые"),
+            (Mode::Object, "Выбранные детали"),
+            (Mode::Face, "Выбранные поверхности"),
+            (Mode::Radii, "Отверстия и радиусы"),
+            (Mode::Thickness, "Только толщина"),
+            (Mode::Distances, "Только расстояния"),
+        ] {
+            ui.selectable_value(&mut options.mode, mode, title);
+        }
+        ui.collapsing("Габариты", |ui| {
+            for (axis, label) in options
+                .axes
+                .iter_mut()
+                .zip(["Длина X", "Ширина Y", "Высота Z"])
+            {
+                ui.checkbox(axis, label);
+            }
+            ui.checkbox(&mut options.face_sizes, "Размеры отдельных поверхностей");
         });
+        ui.collapsing("Толщина", |ui| {
+            ui.checkbox(&mut options.wall, "Стенки деталей");
+            ui.checkbox(&mut options.face_thickness, "Толщина в выбранных точках");
+            ui.checkbox(&mut options.remaining, "Остаток под вырезом");
+            ui.checkbox(&mut options.sides, "Боковые стенки вырезов");
+        });
+        ui.collapsing("Отверстия", |ui| {
+            ui.checkbox(&mut options.diameters, "Диаметры");
+            ui.checkbox(&mut options.profile_size, "Ширина и высота");
+            ui.checkbox(&mut options.radii, "Радиусы и скругления");
+            ui.checkbox(&mut options.depth, "Глубина");
+            ui.checkbox(&mut options.spacing, "Между отверстиями и до краёв");
+        });
+        ui.collapsing("Геометрия", |ui| {
+            ui.checkbox(&mut options.edges, "Длины рёбер выделенных поверхностей");
+            ui.checkbox(&mut options.angles, "Углы между выбранными поверхностями");
+        });
+        ui.collapsing("Расположение", |ui| {
+            ui.checkbox(&mut options.coordinates, "Координаты деталей X/Y/Z");
+            ui.checkbox(&mut options.object_distance, "Расстояния между деталями");
+            ui.checkbox(&mut options.face_distance, "Расстояния между поверхностями");
+            ui.checkbox(&mut options.distances, "Ручные измерения");
+        });
+        ui.add(
+            egui::DragValue::new(&mut options.font)
+                .range(9. ..=22.)
+                .prefix("Подписи "),
+        );
     }
 
     pub fn draw(
@@ -78,14 +138,16 @@ impl Dimensions {
         rect: Rect,
         camera: &Camera,
         project: &Project,
+        selected: &[(Face, &surface::Patch)],
         moving: Option<(u32, V3)>,
         theme: Theme,
     ) {
-        if !self.enabled {
+        let options = self.options;
+        if !options.enabled {
             self.index.clear();
             return;
         }
-        let scope = |part: &Part| match self.mode {
+        let scope = |part: &Part| match options.mode {
             Mode::Object => project.selection.contains(&part.id),
             Mode::Face => project.face.is_some_and(|face| face.id == part.id),
             _ => true,
@@ -95,7 +157,7 @@ impl Dimensions {
             project
                 .parts
                 .iter()
-                .any(|p| p.visible && key(&p.mesh) == *id)
+                .any(|p| project.is_visible(p) && key(&p.mesh) == *id)
         });
         let position = |p: &Part| {
             moving
@@ -103,7 +165,7 @@ impl Dimensions {
                 .map_or(p.pos, |(_, v)| add(p.pos, v))
         };
         let mut occluders = Vec::new();
-        for part in project.parts.iter().filter(|part| part.visible) {
+        for part in project.parts.iter().filter(|part| project.is_visible(part)) {
             self.index
                 .entry(key(&part.mesh))
                 .or_insert_with(|| RayIndex::new(part.mesh.clone()));
@@ -124,12 +186,58 @@ impl Dimensions {
             rect,
             camera,
             theme,
-            font: self.font,
+            font: options.font,
             units: project.units,
             blocked: &occlusion,
             occupied: Vec::new(),
         };
-        if self.distances && matches!(self.mode, Mode::Distances | Mode::Visible | Mode::Object) {
+        if options.mode == Mode::Face {
+            let mut reference = None;
+            for &(face, patch) in selected {
+                let Ok(part) = project.part(face.id) else {
+                    continue;
+                };
+                if !project.is_visible(part) || !Arc::ptr_eq(&patch.mesh, &part.mesh) {
+                    continue;
+                }
+                let pos = position(part);
+                let outward = normal(&part.mesh.tris[face.triangle]);
+                if options.face_sizes || options.edges {
+                    face_dimensions(&mut draw, part, pos, face.triangle, patch, options);
+                }
+                let anchor = add(pos, face.point);
+                if options.face_thickness {
+                    let mut thickness = f32::INFINITY;
+                    self.index[&key(&part.mesh)].hit_after(
+                        face.point,
+                        scale(outward, -1.),
+                        0.0001,
+                        &mut thickness,
+                    );
+                    if thickness.is_finite() {
+                        draw.leader(anchor, thickness, "Толщина");
+                    }
+                }
+                if let Some((first, direction)) = reference {
+                    if options.angles {
+                        let degrees = dot(outward, direction).clamp(-1., 1.).acos().to_degrees();
+                        draw.callout(anchor, format!("{degrees:.1}°"));
+                    }
+                    if options.face_distance {
+                        draw.line(first, anchor, "Между точками ");
+                    }
+                } else {
+                    reference = Some((anchor, outward));
+                    if options.face_distance && selected.len() == 1 {
+                        parallel_distance(&mut draw, project, part, pos, face, position);
+                    }
+                }
+            }
+            return;
+        }
+        if options.distances
+            && matches!(options.mode, Mode::Distances | Mode::Visible | Mode::Object)
+        {
             for anchors in &project.measurements {
                 if !anchors.iter().all(|a| project.part(a.id).is_ok_and(scope)) {
                     continue;
@@ -147,52 +255,56 @@ impl Dimensions {
                 }
             }
         }
-        for part in project.parts.iter().filter(|p| p.visible && scope(p)) {
+        let mut centers = Vec::new();
+        for part in project
+            .parts
+            .iter()
+            .filter(|p| project.is_visible(p) && scope(p))
+        {
             if draw.occupied.len() >= 32 {
                 break;
             }
             let pos = position(part);
-            if self.mode == Mode::Face {
-                if self.sizes {
-                    if let Some(face) = project.face {
-                        face_dimensions(&mut draw, part, pos, face.triangle);
-                    }
-                }
-                if self.distances {
-                    if let Some(face) = project.face {
-                        parallel_distance(&mut draw, project, part, pos, face, position);
-                    }
-                }
-                continue;
-            }
-            if self.features && self.mode != Mode::Distances {
-                if self.mode == Mode::Radii {
-                    round_features(&mut draw, part, pos, true, false);
-                }
-                features(
+            features(&mut draw, part, pos, &self.index[&key(&part.mesh)], options);
+            if matches!(options.mode, Mode::Visible | Mode::Object) {
+                let (lo, hi) = part.mesh.bounds();
+                bounds(
                     &mut draw,
-                    part,
-                    pos,
-                    self.mode != Mode::Radii && self.distances,
-                    self.mode == Mode::Distances,
+                    add(lo, pos),
+                    add(hi, pos),
+                    ["X ", "Y ", "Z "],
+                    options.axes,
                 );
-            } else if self.distances
-                && matches!(self.mode, Mode::Visible | Mode::Object | Mode::Distances)
-            {
-                features(&mut draw, part, pos, true, true);
-            }
-            if matches!(self.mode, Mode::Visible | Mode::Object) {
-                if self.sizes {
-                    let (lo, hi) = part.mesh.bounds();
-                    bounds(&mut draw, add(lo, pos), add(hi, pos), ["X ", "Y ", "Z "]);
+                if options.coordinates {
+                    let [x, y, z] = pos.map(|value| value / project.units.mm());
+                    draw.callout(
+                        add(lo, pos),
+                        format!("X {x:.2}  Y {y:.2}  Z {z:.2} {}", project.units.label()),
+                    );
                 }
-                round_features(&mut draw, part, pos, self.features, self.sizes);
+                centers.push(add(pos, scale(add(lo, hi), 0.5)));
+            }
+            round_features(
+                &mut draw,
+                part,
+                pos,
+                options.radii && matches!(options.mode, Mode::Visible | Mode::Object | Mode::Radii),
+                options.wall
+                    && matches!(options.mode, Mode::Visible | Mode::Object | Mode::Thickness),
+            );
+        }
+        if options.object_distance {
+            for pair in centers.windows(2) {
+                draw.line(pair[0], pair[1], "Между центрами ");
             }
         }
-        if self.sizes && self.mode == Mode::Visible && occluders.len() > 1 {
+        if options.axes.into_iter().any(|show| show)
+            && options.mode == Mode::Visible
+            && occluders.len() > 1
+        {
             let mut lo = [f32::INFINITY; 3];
             let mut hi = [f32::NEG_INFINITY; 3];
-            for part in project.parts.iter().filter(|part| part.visible) {
+            for part in project.parts.iter().filter(|part| project.is_visible(part)) {
                 let (a, b) = part.mesh.bounds();
                 let pos = position(part);
                 for i in 0..3 {
@@ -200,7 +312,7 @@ impl Dimensions {
                     hi[i] = hi[i].max(b[i] + pos[i]);
                 }
             }
-            bounds(&mut draw, lo, hi, ["Σ X ", "Σ Y ", "Σ Z "]);
+            bounds(&mut draw, lo, hi, ["Σ X ", "Σ Y ", "Σ Z "], options.axes);
         }
     }
 }
@@ -217,6 +329,63 @@ struct Labels<'a> {
 }
 
 impl Labels<'_> {
+    fn leader(&mut self, anchor: V3, value: f32, prefix: &str) {
+        self.callout(
+            anchor,
+            format!(
+                "{prefix} {:.2} {}",
+                value / self.units.mm(),
+                self.units.label()
+            ),
+        );
+    }
+
+    fn callout(&mut self, anchor: V3, text: String) {
+        const OFFSETS: [[f32; 2]; 8] = [
+            [24., -20.],
+            [-24., -20.],
+            [24., 20.],
+            [-24., 20.],
+            [42., -32.],
+            [-42., -32.],
+            [42., 32.],
+            [-42., 32.],
+        ];
+        let (pixel, depth) = self.camera.project(self.rect, anchor);
+        if depth <= 0.01 || self.occupied.len() >= 32 || (self.blocked)(pixel, depth) {
+            return;
+        }
+        let galley =
+            self.painter
+                .layout_no_wrap(text, FontId::proportional(self.font), self.theme.text);
+        for [x, y] in OFFSETS {
+            let elbow = pixel + egui::vec2(x, y);
+            let center = elbow + egui::vec2(x.signum() * galley.size().x * 0.5, 0.);
+            let label = Rect::from_center_size(center, galley.size()).expand(3.);
+            if !self.rect.contains_rect(label)
+                || self.occupied.iter().any(|r| r.intersects(label))
+                || [
+                    label.min,
+                    label.center(),
+                    label.max,
+                    label.left_bottom(),
+                    label.right_top(),
+                ]
+                .into_iter()
+                .any(|p| (self.blocked)(p, depth))
+            {
+                continue;
+            }
+            self.painter
+                .line_segment([pixel, elbow], Stroke::new(1_f32, self.theme.muted));
+            self.painter.rect_filled(label, 3., self.theme.main);
+            self.painter
+                .galley(center - galley.size() * 0.5, galley, self.theme.text);
+            self.occupied.push(label);
+            return;
+        }
+    }
+
     fn line(&mut self, a: V3, b: V3, prefix: &str) -> bool {
         if self.occupied.len() >= 32 {
             return false;
@@ -308,8 +477,11 @@ impl Labels<'_> {
     }
 }
 
-fn bounds(draw: &mut Labels, lo: V3, hi: V3, prefixes: [&str; 3]) {
+fn bounds(draw: &mut Labels, lo: V3, hi: V3, prefixes: [&str; 3], axes: [bool; 3]) {
     for axis in 0..3 {
+        if !axes[axis] {
+            continue;
+        }
         let mut candidates = Vec::new();
         for corner in 0..8 {
             if corner & (1 << axis) != 0 {
@@ -345,7 +517,7 @@ fn parallel_distance(
     let anchor = add(face.point, pos);
     for direction in [axis, axis.map(|x| -x)] {
         let mut nearest = None::<(f32, bool)>;
-        for other in project.parts.iter().filter(|p| p.visible) {
+        for other in project.parts.iter().filter(|p| project.is_visible(p)) {
             let origin = sub(anchor, position(other));
             for tri in &other.mesh.tris {
                 if let Some(depth) = crate::scene::triangle_depth(origin, direction, *tri) {
@@ -363,10 +535,22 @@ fn parallel_distance(
     }
 }
 
-fn face_dimensions(draw: &mut Labels, part: &Part, pos: V3, triangle: usize) {
-    let Some(patch) = surface::patch(part, triangle) else {
+fn face_dimensions(
+    draw: &mut Labels,
+    part: &Part,
+    pos: V3,
+    triangle: usize,
+    patch: &surface::Patch,
+    options: Options,
+) {
+    if options.edges {
+        for &[a, b] in patch.boundary.iter().take(32) {
+            draw.line(add(pos, a), add(pos, b), "");
+        }
+    }
+    if !options.face_sizes {
         return;
-    };
+    }
     let Ok([u, v, _]) = cut_axes(normal(&part.mesh.tris[triangle]), 0.) else {
         return;
     };
@@ -394,9 +578,15 @@ fn face_dimensions(draw: &mut Labels, part: &Part, pos: V3, triangle: usize) {
     }
 }
 
-fn features(draw: &mut Labels, part: &Part, pos: V3, distances: bool, distances_only: bool) {
+fn features(draw: &mut Labels, part: &Part, pos: V3, index: &RayIndex, options: Options) {
+    let show_shape = matches!(options.mode, Mode::Visible | Mode::Object | Mode::Radii);
+    let show_thickness = options.mode != Mode::Distances;
+    let show_spacing = options.spacing && options.mode != Mode::Thickness;
     let mut centers = Vec::new();
     for hole in part.holes.iter().filter(|hole| hole.enabled).take(64) {
+        if hole.profile.as_ref().is_some_and(|p| p.pull.is_some()) {
+            continue;
+        }
         let Some(inverse) = mat_inverse(&hole.frame) else {
             continue;
         };
@@ -421,12 +611,19 @@ fn features(draw: &mut Labels, part: &Part, pos: V3, distances: bool, distances_
         let Ok([u, v, _]) = cut_axes(hole.inward, angle) else {
             continue;
         };
-        let point = |v| add(pos, mat_vec(&frame, v));
+        let local = |v| mat_vec(&frame, v);
+        let point = |v| add(pos, local(v));
         let center = point(hole.point);
         let circular = hole.profile.as_ref().is_none_or(
             |p| matches!(p.profile,Profile::Ellipse{width,height} if (width-height).abs()<1e-5),
         );
-        if !distances_only {
+        if show_shape
+            && if circular {
+                options.diameters
+            } else {
+                options.profile_size
+            }
+        {
             for (i, axis) in [u, v].into_iter().enumerate() {
                 let a = point(add(hole.point, scale(axis, -sides[i] * 0.5)));
                 let b = point(add(hole.point, scale(axis, sides[i] * 0.5)));
@@ -434,6 +631,8 @@ fn features(draw: &mut Labels, part: &Part, pos: V3, distances: bool, distances_
                     break;
                 }
             }
+        }
+        if show_shape && options.radii {
             if let Some(Profile::Rectangle {
                 width,
                 height,
@@ -452,26 +651,76 @@ fn features(draw: &mut Labels, part: &Part, pos: V3, distances: bool, distances_
                 }
             }
         }
-        centers.push(center);
-    }
-    if distances {
-        for pair in centers.windows(2) {
-            draw.line(pair[0], pair[1], "↔ ");
+        let toward_bottom = |p, distance| add(p, scale(hole.inward, distance));
+        if let Some(depth) = hole.depth {
+            let floor = local(toward_bottom(hole.point, depth));
+            let rim = local(hole.point);
+            let span = sub(floor, rim);
+            if let Ok(axis) = crate::geometry::unit(span) {
+                if show_shape && options.depth {
+                    draw.leader(add(pos, floor), dot(span, span).sqrt(), "Глубина");
+                }
+                if show_thickness && options.remaining {
+                    let mut thickness = f32::INFINITY;
+                    index.hit_after(floor, axis, 0.0001, &mut thickness);
+                    if thickness.is_finite() {
+                        draw.leader(add(pos, floor), thickness, "Дно");
+                    }
+                }
+            }
         }
-        let (lo, hi) = part.mesh.bounds();
-        for point in centers {
-            let local = sub(point, pos);
-            let closest = (0..3)
-                .flat_map(|i| [(i, lo[i]), (i, hi[i])])
-                .filter_map(|(i, x)| {
-                    let d = (x - local[i]).abs();
-                    (d > 0.002).then_some((d, i, x))
-                })
-                .min_by(|a, b| a.0.total_cmp(&b.0));
-            if let Some((_, i, x)) = closest {
-                let mut edge = point;
-                edge[i] = pos[i] + x;
-                draw.line(point, edge, "↔ ");
+        if options.sides && show_thickness || show_spacing {
+            let entry = toward_bottom(
+                hole.point,
+                hole.depth.map_or(0.01, |depth| depth.min(0.02) * 0.5),
+            );
+            let local_entry = local(entry);
+            let mut sides = Vec::new();
+            for tangent in [u, scale(u, -1.), v, scale(v, -1.)] {
+                let Ok(direction) = crate::geometry::unit(local(tangent)) else {
+                    continue;
+                };
+                let mut rim = f32::INFINITY;
+                index.hit_after(local_entry, direction, 0.0001, &mut rim);
+                if !rim.is_finite() {
+                    continue;
+                }
+                let wall_start = add(local_entry, scale(direction, rim));
+                let mut wall = f32::INFINITY;
+                index.hit_after(wall_start, direction, 0.0001, &mut wall);
+                if wall.is_finite() {
+                    let anchor = add(center, scale(direction, rim));
+                    sides.push((anchor, wall));
+                }
+            }
+            if options.sides && show_thickness && !circular {
+                for &(anchor, wall) in &sides {
+                    draw.leader(anchor, wall, "Стенка");
+                }
+            } else if let Some(&(anchor, wall)) = sides.iter().min_by(|a, b| a.1.total_cmp(&b.1)) {
+                draw.leader(
+                    anchor,
+                    wall,
+                    if options.sides && show_thickness {
+                        "Мин. стенка"
+                    } else {
+                        "До края"
+                    },
+                );
+            }
+        }
+        centers.push((center, circular.then_some(hole.diameter * 0.5)));
+    }
+    if show_spacing {
+        for (i, &(center, _)) in centers.iter().enumerate() {
+            if let Some(&(other, _)) = centers[i + 1..].iter().min_by(|a, b| {
+                let distance = |p| {
+                    let d = sub(p, center);
+                    dot(d, d)
+                };
+                distance(a.0).total_cmp(&distance(b.0))
+            }) {
+                draw.line(center, other, "Шаг ");
             }
         }
     }
@@ -541,8 +790,11 @@ mod tests {
         let ctx = egui::Context::default();
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
         let mut dimensions = Dimensions {
-            enabled: true,
-            mode: Mode::Object,
+            options: Options {
+                enabled: true,
+                mode: Mode::Object,
+                ..Options::default()
+            },
             ..Dimensions::default()
         };
         let draw = |dimensions: &mut Dimensions, project: &Project, camera: &Camera| {
@@ -553,7 +805,15 @@ mod tests {
                 },
                 |ctx| {
                     let painter = ctx.layer_painter(egui::LayerId::background());
-                    dimensions.draw(&painter, rect, camera, project, None, Theme::new(false));
+                    dimensions.draw(
+                        &painter,
+                        rect,
+                        camera,
+                        project,
+                        &[],
+                        None,
+                        Theme::new(false),
+                    );
                 },
             )
             .shapes

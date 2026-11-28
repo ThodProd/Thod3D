@@ -7,6 +7,168 @@ fn run(p: &mut Project, name: &str, args: Value) -> Result<String> {
 }
 
 #[test]
+fn oval_preview_uses_selected_normal_and_leaves_ten_percent() -> Result<()> {
+    let mut project = Project::default();
+    run(&mut project, "create_box", json!({"w":20,"d":20,"h":5}))?;
+    let top = project
+        .part(1)?
+        .mesh
+        .tris
+        .iter()
+        .position(|tri| model::normal(tri)[2] > 0.99)
+        .unwrap();
+    run(
+        &mut project,
+        "select_face",
+        json!({"id":1,"triangle":top,"point":[10,10,5]}),
+    )?;
+    let cmd = command(
+        "cut_profile",
+        json!({
+            "id":1,"point":[11,10,5],"limit":{"remaining_percent":10},
+            "cut":{"profile":{"shape":"ellipse","width":8,"height":4}}
+        }),
+    );
+    let progress = tempfile::NamedTempFile::new()?;
+    let preview = worker::preview(project.clone(), &[cmd.clone()], progress.path())?;
+    let part = preview.project.part(1)?;
+    assert_eq!(part.holes[0].depth, Some(4.5));
+    assert_eq!(part.mesh.topology().0, 0);
+    let mut floor = f32::INFINITY;
+    intersection::RayIndex::new(part.mesh.clone()).hit([11., 10., 5.], [0., 0., -1.], &mut floor);
+    assert!((floor - 4.5).abs() < 0.001);
+    assert!(project.part(1)?.holes.is_empty());
+    let mut conflict = cmd;
+    conflict.args["depth"] = json!(3);
+    assert!(commands::call(&mut project, &conflict).is_err());
+    assert!(project.part(1)?.holes.is_empty());
+    Ok(())
+}
+
+#[test]
+fn oval_recess_respects_thinnest_material_under_profile() -> Result<()> {
+    let mut project = Project::default();
+    run(&mut project, "create_wedge", json!({"w":20,"d":20,"h":10}))?;
+    run(
+        &mut project,
+        "cut_profile",
+        json!({
+            "id":1,"point":[8,10,0],"inward":[0,0,1],"limit":{"remaining_mm":0.5},
+            "cut":{"profile":{"shape":"ellipse","width":8,"height":4}}
+        }),
+    )?;
+    let part = project.part(1)?;
+    let depth = part.holes[0].depth.unwrap();
+    assert!((depth - 3.5).abs() < 0.001);
+    assert_eq!(part.mesh.topology().0, 0);
+    Ok(())
+}
+
+#[test]
+fn group_visibility_preserves_individual_visibility() -> Result<()> {
+    let mut project = Project::default();
+    run(&mut project, "create_box", json!({"w":10,"d":10,"h":10}))?;
+    run(&mut project, "create_box", json!({"w":5,"d":5,"h":5}))?;
+    run(&mut project, "group", json!({"name":"Группа","ids":[1,2]}))?;
+    run(&mut project, "set_visible", json!({"id":2,"visible":false}))?;
+    run(
+        &mut project,
+        "set_group_visible",
+        json!({"id":3,"visible":false}),
+    )?;
+    assert!(project.parts.iter().all(|part| !project.is_visible(part)));
+    run(
+        &mut project,
+        "set_group_visible",
+        json!({"id":3,"visible":true}),
+    )?;
+    assert!(project.is_visible(project.part(1)?));
+    assert!(!project.is_visible(project.part(2)?));
+    Ok(())
+}
+
+#[test]
+fn editing_a_linked_profile_updates_its_mirror_and_layer_visibility() -> Result<()> {
+    let mut project = Project::default();
+    run(&mut project, "create_box", json!({"w":40,"d":20,"h":5}))?;
+    for (x, angle) in [(10, 15), (30, 165)] {
+        run(
+            &mut project,
+            "cut_profile",
+            json!({
+                "id":1,"point":[x,10,5],"inward":[0,0,-1],"depth":2,
+                "cut":{"angle":angle,"profile":{"shape":"ellipse","width":6,"height":4}}
+            }),
+        )?;
+    }
+    run(&mut project, "link_profile_cuts", json!({"id":1}))?;
+    run(
+        &mut project,
+        "edit_profile_cut",
+        json!({
+            "id":1,"index":0,"depth":3,
+            "cut":{"angle":35,"profile":{"shape":"ellipse","width":7,"height":4}}
+        }),
+    )?;
+    let holes = &project.part(1)?.holes;
+    assert_eq!(holes[1].profile.as_ref().unwrap().angle, 145.);
+    assert_eq!(holes[1].depth, Some(3.));
+    run(
+        &mut project,
+        "set_cut_layer",
+        json!({"id":1,"index":1,"enabled":false}),
+    )?;
+    assert!(project.part(1)?.holes.iter().all(|hole| !hole.enabled));
+    Ok(())
+}
+
+#[test]
+fn batched_face_preview_applies_the_local_normal_for_each_face() -> Result<()> {
+    let mut app = App::new();
+    run(
+        &mut app.project,
+        "create_box",
+        json!({"w":30,"d":30,"h":15}),
+    )?;
+    let face_at = |outward, point| -> Result<commands::Face> {
+        let triangle = app
+            .project
+            .part(1)?
+            .mesh
+            .tris
+            .iter()
+            .position(|tri| model::normal(tri) == outward)
+            .unwrap();
+        Ok(commands::Face {
+            id: 1,
+            triangle,
+            point,
+        })
+    };
+    let top = face_at([0., 0., 1.], [8., 8., 15.])?;
+    let side = face_at([1., 0., 0.], [30., 21., 7.])?;
+    app.start_hole();
+    app.select_surface(top, false);
+    app.select_surface(side, true);
+    app.cut.depth = cut_tool::Depth::RemainingPercent;
+    app.cut.shape = cut_tool::Shape::Ellipse;
+    app.cut.width = 6.;
+    app.cut.height = 4.;
+    let calls = app.cut_calls()?;
+    let progress = tempfile::NamedTempFile::new()?;
+    let result = worker::preview(app.project.clone(), &calls, progress.path())?;
+    let part = result.project.part(1)?;
+    assert_eq!(part.holes.len(), 2);
+    assert_eq!(part.holes[0].inward, [0., 0., -1.]);
+    assert_eq!(part.holes[0].depth, Some(13.5));
+    assert_eq!(part.holes[1].inward, [-1., 0., 0.]);
+    assert_eq!(part.holes[1].depth, Some(27.));
+    assert_eq!(part.mesh.topology().0, 0);
+    assert!(app.project.part(1)?.holes.is_empty());
+    Ok(())
+}
+
+#[test]
 fn new_primitives_and_rectangular_cut_are_closed() -> Result<()> {
     let mut p = Project::default();
     for (name, args, size) in [
@@ -555,14 +717,35 @@ fn local_model_plans_enclosure_wall_and_hole() -> Result<()> {
     cube.write_stl("box", &input)?;
     let mut p = Project::default();
     run(&mut p, "import", json!({"path":input}))?;
+    let top = p
+        .part(1)?
+        .mesh
+        .tris
+        .iter()
+        .position(|tri| model::normal(tri)[2] > 0.99)
+        .unwrap();
     run(
         &mut p,
         "select_face",
-        json!({"id":1,"triangle":2,"point":[10,10,10]}),
+        json!({"id":1,"triangle":top,"point":[10,10,10]}),
     )?;
+    let oval = infer(
+        &p,
+        "Сделай на выбранной грани овальное углубление 8 × 4 мм, оставив снизу 10% толщины материала.",
+    )?;
+    let hole = &oval.part(1)?.holes[0];
+    assert!(matches!(
+        hole.profile.as_ref().map(|cut| &cut.profile),
+        Some(geometry::Profile::Ellipse {
+            width: 8.,
+            height: 4.
+        })
+    ));
+    assert_eq!(hole.depth, Some(9.));
     let p = infer(&p, "Сделай сквозное отверстие диаметром 5 мм здесь.")?;
     assert_eq!(p.part(1)?.holes[0].diameter, 5.);
     assert_eq!(p.part(1)?.holes[0].point, [10., 10., 10.]);
+    assert_eq!(p.part(1)?.holes[0].depth, None);
     let mut p = p;
     run(&mut p, "set_bed_target", json!({"point":[35,45,0]}))?;
     let p = infer(&p, "Создай здесь бокс 20 × 10 × 8 мм.")?;

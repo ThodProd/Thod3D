@@ -57,6 +57,51 @@ pub fn icon_button(
     response.on_hover_text(name)
 }
 
+pub fn visibility_button(ui: &mut egui::Ui, visible: bool) -> egui::Response {
+    let label = if visible {
+        "Скрыть"
+    } else {
+        "Показать"
+    };
+    let response = ui.add_sized([25., 21.], egui::Button::new("").frame(false));
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
+    let stroke = ui.style().interact(&response).fg_stroke;
+    let center = response.rect.center();
+    let point = |x, y| center + egui::vec2(x, y);
+    if visible {
+        ui.painter().add(Shape::closed_line(
+            vec![
+                point(-8., 0.),
+                point(-4., -3.5),
+                point(0., -4.5),
+                point(4., -3.5),
+                point(8., 0.),
+                point(4., 3.5),
+                point(0., 4.5),
+                point(-4., 3.5),
+            ],
+            stroke,
+        ));
+        ui.painter().circle_filled(center, 1.8, stroke.color);
+    } else {
+        ui.painter().add(Shape::line(
+            vec![
+                point(-8., -2.),
+                point(-4., 1.5),
+                point(0., 2.5),
+                point(4., 1.5),
+                point(8., -2.),
+            ],
+            stroke,
+        ));
+        for x in [-4., 0., 4.] {
+            ui.painter()
+                .line_segment([point(x, 2.), point(x * 1.35, 5.)], stroke);
+        }
+    }
+    response.on_hover_text(label)
+}
+
 fn paint_icon(painter: &egui::Painter, center: Pos2, icon: Icon, color: Color32) {
     let stroke = Stroke::new(1.65_f32, color);
     let point = |[x, y]: [f32; 2]| center + egui::vec2(x, y);

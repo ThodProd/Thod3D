@@ -20,9 +20,26 @@ pub enum Shape {
 pub enum Depth {
     Through,
     Blind,
+    RemainingMm,
+    RemainingPercent,
     Next,
     Opposite,
     Center,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MirrorPlane {
+    Object(usize),
+    World(usize),
+    Surface,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MirrorMode {
+    Placement,
+    Copy,
+    Linked,
+    Once,
 }
 
 #[derive(Clone, Copy)]
@@ -39,6 +56,7 @@ impl Placement {
     }
 }
 
+#[derive(Clone)]
 pub struct CutTool {
     pub shape: Shape,
     pub width: f32,
@@ -47,18 +65,31 @@ pub struct CutTool {
     pub angle: f32,
     pub depth: Depth,
     pub distance: f32,
+    pub remaining_mm: f32,
+    pub remaining_percent: f32,
     pub proportional: bool,
-    pub mirror_axis: Option<usize>,
+    pub mirror_plane: Option<MirrorPlane>,
+    pub mirror_mode: MirrorMode,
     pub snap_step: f32,
     pub snap_radius: f32,
-    pub snap_active: bool,
+    pub snap_geometry: bool,
+    pub snap: Option<Snap>,
     pub contour: Vec<[f32; 2]>,
     pub placement: Option<Placement>,
     pub pull: Option<geometry::Pull>,
     pub sketch: Sketch,
     pub selected_vertex: Option<usize>,
     pub smooth: bool,
-    drag: Option<(Handle, Placement, [f32; 2], f32, f32)>,
+    drag: Option<(Pos2, DragStart)>,
+}
+
+type DragStart = (Handle, Placement, [f32; 2], f32, f32);
+
+#[derive(Clone, Copy)]
+pub struct Snap {
+    pub from: V3,
+    pub target: V3,
+    pub name: &'static str,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -284,11 +315,15 @@ impl Default for CutTool {
             angle: 0.,
             depth: Depth::Through,
             distance: 3.,
+            remaining_mm: 0.5,
+            remaining_percent: 10.,
             proportional: false,
-            mirror_axis: None,
+            mirror_plane: None,
+            mirror_mode: MirrorMode::Copy,
             snap_step: 0.,
             snap_radius: 12.,
-            snap_active: false,
+            snap_geometry: false,
+            snap: None,
             contour: vec![[-5., -3.], [5., -3.], [0., 3.]],
             placement: None,
             pull: None,
@@ -301,11 +336,26 @@ impl Default for CutTool {
 }
 
 impl CutTool {
+    pub fn dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
     fn equal_sides(&self) -> bool {
         self.shape == Shape::Circle || self.shape == Shape::Square && self.proportional
     }
 
     pub fn sizes(&self) -> [f32; 2] {
+        if self.shape == Shape::Polygon && !self.contour.is_empty() {
+            return std::array::from_fn(|axis| {
+                let (lo, hi) = self
+                    .contour
+                    .iter()
+                    .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), point| {
+                        (lo.min(point[axis]), hi.max(point[axis]))
+                    });
+                (hi - lo).max(0.01)
+            });
+        }
         [
             self.width,
             if self.equal_sides() {
@@ -456,6 +506,7 @@ impl CutTool {
             let _ = distance;
             self.shape = Shape::Polygon;
             self.contour = points;
+            self.sketch = Sketch::Edit;
             self.contour.insert(index, point);
             self.selected_vertex = Some(index);
             self.sketch = Sketch::Edit;
@@ -465,20 +516,18 @@ impl CutTool {
 
     pub fn cut_depth(&self, part: &Part, place: Placement) -> anyhow::Result<Option<f32>> {
         let depth = match self.depth {
-            Depth::Through => return Ok(None),
+            Depth::Through | Depth::RemainingMm | Depth::RemainingPercent | Depth::Opposite => {
+                return Ok(None);
+            }
             Depth::Blind => self.distance,
-            Depth::Next | Depth::Opposite => {
+            Depth::Next => {
                 let crossings = part
                     .mesh
                     .tris
                     .iter()
                     .filter_map(|tri| scene::triangle_depth(place.point, place.inward, *tri))
                     .filter(|t| *t > 0.001);
-                let distance = if self.depth == Depth::Next {
-                    crossings.reduce(f32::min)
-                } else {
-                    crossings.reduce(f32::max)
-                };
+                let distance = crossings.reduce(f32::min);
                 distance.ok_or_else(|| anyhow::anyhow!("На оси выреза нет второй поверхности"))?
                     + 0.01
             }
@@ -495,8 +544,30 @@ impl CutTool {
         Ok(Some(depth))
     }
 
+    pub fn limit(&self) -> Option<geometry::CutLimit> {
+        match self.depth {
+            Depth::RemainingMm => Some(geometry::CutLimit::RemainingMm(self.remaining_mm)),
+            Depth::RemainingPercent => {
+                Some(geometry::CutLimit::RemainingPercent(self.remaining_percent))
+            }
+            Depth::Opposite => Some(geometry::CutLimit::ToOpposite),
+            _ => None,
+        }
+    }
+
     pub fn set_size(&mut self, axis: usize, size: f32) {
         let size = size.clamp(0.01, 1e6);
+        if self.shape == Shape::Polygon {
+            let factor = size / self.sizes()[axis];
+            for point in &mut self.contour {
+                if self.proportional {
+                    *point = point.map(|v| v * factor);
+                } else {
+                    point[axis] *= factor;
+                }
+            }
+            return;
+        }
         if self.equal_sides() {
             self.width = size;
             self.height = size;
@@ -521,6 +592,11 @@ impl CutTool {
         *self = Self {
             placement: self.placement,
             shape: self.shape,
+            snap_step: self.snap_step,
+            snap_radius: self.snap_radius,
+            snap_geometry: self.snap_geometry,
+            mirror_plane: self.mirror_plane,
+            mirror_mode: self.mirror_mode,
             pull: self.pull.as_ref().map(|_| geometry::Pull {
                 distance: 3.,
                 symmetric: false,
@@ -537,29 +613,94 @@ impl CutTool {
         &self,
         part: &Part,
         place: Placement,
-        axis: usize,
+        plane: MirrorPlane,
     ) -> anyhow::Result<(Placement, ProfileCut)> {
-        let (lo, hi) = part.mesh.bounds();
-        let reflect = |mut vector: V3| {
-            vector[axis] = -vector[axis];
-            vector
+        let (origin, normal) = self.mirror_frame(part, place, plane);
+        let reflect = |vector| {
+            scene::sub(
+                vector,
+                scene::scale(normal, 2. * geometry::dot(vector, normal)),
+            )
         };
-        let mut point = reflect(place.point);
-        point[axis] += lo[axis] + hi[axis];
+        let point = scene::add(origin, reflect(scene::sub(place.point, origin)));
         let inward = reflect(place.inward);
         let [old_u, _, _] = geometry::cut_axes(place.inward, self.angle)?;
         let [u, v, _] = geometry::cut_axes(inward, 0.)?;
         let reflected = reflect(old_u);
-        let mut cut = self.profile()?;
-        cut.angle = geometry::dot(reflected, v)
+        let angle = geometry::dot(reflected, v)
             .atan2(geometry::dot(reflected, u))
             .to_degrees();
-        if let Profile::Polygon { points } = &mut cut.profile {
-            for point in points {
-                point[1] = -point[1];
+        Ok((
+            Placement { point, inward },
+            self.profile()?.reflected(angle),
+        ))
+    }
+
+    fn mirror_frame(&self, part: &Part, place: Placement, plane: MirrorPlane) -> (V3, V3) {
+        let (lo, hi) = part.mesh.bounds();
+        let center = scene::scale(scene::add(lo, hi), 0.5);
+        let normal = |axis| std::array::from_fn(|i| if i == axis { 1. } else { 0. });
+        match plane {
+            MirrorPlane::Object(axis) => (center, normal(axis)),
+            MirrorPlane::World(axis) => {
+                let mut origin = center;
+                origin[axis] = -part.pos[axis];
+                (origin, normal(axis))
             }
+            MirrorPlane::Surface => (place.point, place.inward),
         }
-        Ok((Placement { point, inward }, cut))
+    }
+
+    pub fn constrain(&self, part: &Part, mut place: Placement) -> Placement {
+        let Some(plane) = self
+            .mirror_plane
+            .filter(|_| self.mirror_mode == MirrorMode::Placement)
+        else {
+            return place;
+        };
+        let (origin, normal) = self.mirror_frame(part, place, plane);
+        let tangent = scene::sub(
+            normal,
+            scene::scale(place.inward, geometry::dot(normal, place.inward)),
+        );
+        let squared = geometry::dot(tangent, tangent);
+        if squared > 1e-6 {
+            let offset = geometry::dot(scene::sub(place.point, origin), normal);
+            place.point = scene::sub(place.point, scene::scale(tangent, offset / squared));
+        }
+        place
+    }
+
+    fn guide_mirror_plane(
+        &self,
+        painter: &egui::Painter,
+        camera: &Camera,
+        rect: Rect,
+        part: &Part,
+        place: Placement,
+        plane: MirrorPlane,
+        color: Color32,
+    ) {
+        let (origin, normal) = self.mirror_frame(part, place, plane);
+        let Ok([u, v, _]) = geometry::cut_axes(normal, 0.) else {
+            return;
+        };
+        let size = part.mesh.size();
+        let reach = geometry::dot(size, size).sqrt() * 0.45;
+        let corners = [[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]].map(|[x, y]| {
+            let world = scene::add(
+                scene::add(part.pos, origin),
+                scene::add(scene::scale(u, x * reach), scene::scale(v, y * reach)),
+            );
+            camera.project(rect, world)
+        });
+        if corners.iter().all(|&(_, z)| z > 0.01) {
+            painter.add(egui::Shape::convex_polygon(
+                corners.iter().map(|&(point, _)| point).collect(),
+                color.gamma_multiply(0.10),
+                Stroke::new(1_f32, color.gamma_multiply(0.5)),
+            ));
+        }
     }
 
     pub fn guide(
@@ -572,9 +713,14 @@ impl CutTool {
         color: Color32,
     ) {
         let Ok(profile) = self.profile() else { return };
+        let place = self.constrain(part, place);
         self.guide_profile(painter, camera, rect, part, place, &profile, color);
-        if let Some(axis) = self.mirror_axis {
-            if let Ok((mirror, profile)) = self.mirrored(part, place, axis) {
+        if let Some(plane) = self.mirror_plane {
+            self.guide_mirror_plane(painter, camera, rect, part, place, plane, color);
+            if let Some((mirror, profile)) = (self.mirror_mode != MirrorMode::Placement)
+                .then(|| self.mirrored(part, place, plane).ok())
+                .flatten()
+            {
                 self.guide_profile(
                     painter,
                     camera,
@@ -641,6 +787,9 @@ impl CutTool {
             let Ok(depth) = self.cut_depth(part, place) else {
                 return;
             };
+            if self.limit().is_some() {
+                return; // The worker preview shows the resolved cut on the actual mesh.
+            }
             let Ok((_, end)) = geometry::cut_range(&part.mesh, place.point, n, depth) else {
                 return;
             };
@@ -682,11 +831,13 @@ impl CutTool {
         camera: &Camera,
         rect: Rect,
         part: &Part,
+        patch: Option<&crate::surface::Patch>,
         palette: Theme,
     ) -> bool {
         let Some(place) = self.placement else {
             return false;
         };
+        let place = self.constrain(part, place);
         let Ok([u, v, normal]) = geometry::cut_axes(place.inward, self.angle) else {
             return false;
         };
@@ -723,7 +874,13 @@ impl CutTool {
             } else {
                 handles.extend(vertices);
             }
-        } else if self.sketch == Sketch::Edit {
+        }
+        if self.sketch == Sketch::Edit {
+            let separation = if self.shape == Shape::Polygon {
+                1.3
+            } else {
+                1.
+            };
             let mut axes = vec![(1, 0), (-1, 0), (0, 1), (0, -1)];
             if matches!(
                 self.shape,
@@ -734,7 +891,10 @@ impl CutTool {
             handles.extend(axes.into_iter().map(|(sx, sy)| {
                 (
                     Handle::Size(sx, sy),
-                    point(x * f32::from(sx), y * f32::from(sy)),
+                    point(
+                        x * f32::from(sx) * separation,
+                        y * f32::from(sy) * separation,
+                    ),
                 )
             }));
         }
@@ -776,14 +936,19 @@ impl CutTool {
                     self.selected_vertex = Some(index);
                 }
             }
-            if response.drag_started() {
-                self.drag = Some((
-                    handle,
-                    place,
-                    self.sizes(),
-                    self.angle,
-                    self.pull.as_ref().map_or(0., |pull| pull.distance),
-                ));
+            if response.drag_started_by(egui::PointerButton::Primary) {
+                if let Some(start) = ui.input(|i| i.pointer.press_origin()) {
+                    self.drag = Some((
+                        start,
+                        (
+                            handle,
+                            place,
+                            self.sizes(),
+                            self.angle,
+                            self.pull.as_ref().map_or(0., |pull| pull.distance),
+                        ),
+                    ));
+                }
             }
             interacting |= response.hovered() || response.dragged() || response.clicked();
             let selected = matches!(handle,Handle::Vertex(i) if self.selected_vertex==Some(i));
@@ -798,22 +963,17 @@ impl CutTool {
             );
             painter.circle_stroke(pixel, 5., Stroke::new(1.5_f32, palette.accent));
         }
-        if let Some((handle, initial, size, angle, distance)) = self.drag {
+        if let Some((start, state)) = self.drag {
             interacting = true;
             if let Some(mouse) = ui.input(|i| i.pointer.interact_pos()) {
-                let origin = scene::add(part.pos, initial.point);
-                let start = ui.input(|i| i.pointer.press_origin()).unwrap_or(mouse);
-                self.drag_handle(
-                    camera,
-                    rect,
-                    (start, mouse),
-                    origin,
-                    (handle, initial, size, angle, distance),
-                );
+                let origin = scene::add(part.pos, state.1.point);
+                let snap = !ui.input(|i| i.modifiers.alt);
+                self.drag_handle(camera, rect, (start, mouse), origin, state, patch, snap);
             }
         }
         if !ui.input(|i| i.pointer.primary_down()) {
             self.drag = None;
+            self.snap = None;
         }
         interacting
     }
@@ -824,13 +984,9 @@ impl CutTool {
         rect: Rect,
         (start, mouse): (Pos2, Pos2),
         origin: V3,
-        (handle, initial, [width, height], angle, distance): (
-            Handle,
-            Placement,
-            [f32; 2],
-            f32,
-            f32,
-        ),
+        (handle, initial, [width, height], angle, distance): DragStart,
+        patch: Option<&crate::surface::Patch>,
+        snap_enabled: bool,
     ) {
         let Ok([u, v, normal]) = geometry::cut_axes(initial.inward, angle) else {
             return;
@@ -860,21 +1016,66 @@ impl CutTool {
         match handle {
             Handle::Center => {
                 let mut point = scene::add(initial.point, delta);
-                self.snap_active = false;
-                if self.snap_step > 0. {
+                self.snap = None;
+                if snap_enabled {
                     let part_origin = scene::sub(origin, initial.point);
-                    let target = scene::add(part_origin, point);
-                    let rounded = target.map(|v| (v / self.snap_step).round() * self.snap_step);
-                    let off_plane = geometry::dot(scene::sub(rounded, origin), normal);
-                    let snapped = scene::sub(rounded, scene::scale(normal, off_plane));
-                    if camera
-                        .project(rect, snapped)
-                        .0
-                        .distance(camera.project(rect, target).0)
-                        <= self.snap_radius
-                    {
-                        self.snap_active = true;
-                        point = scene::sub(snapped, part_origin);
+                    let from = scene::add(part_origin, point);
+                    let pixel = camera.project(rect, from).0;
+                    let mut closest = self.snap_radius;
+                    let mut candidate = |raw, name, tolerance: f32| {
+                        let off_plane = geometry::dot(scene::sub(raw, origin), normal);
+                        let target = scene::sub(raw, scene::scale(normal, off_plane));
+                        let (position, depth) = camera.project(rect, target);
+                        let distance = position.distance(pixel);
+                        if depth > 0.01 && distance < closest && distance <= tolerance {
+                            closest = distance;
+                            self.snap = Some(Snap { from, target, name });
+                        }
+                    };
+                    if let Some(patch) = patch.filter(|_| self.snap_geometry) {
+                        candidate(
+                            scene::add(part_origin, patch.center),
+                            "Центр грани",
+                            self.snap_radius,
+                        );
+                        for [a, b] in &patch.boundary {
+                            let edge = scene::sub(*b, *a);
+                            let length = geometry::dot(edge, edge);
+                            if length > 1e-8 {
+                                let t = (geometry::dot(scene::sub(point, *a), edge) / length)
+                                    .clamp(0., 1.);
+                                candidate(
+                                    scene::add(part_origin, scene::add(*a, scene::scale(edge, t))),
+                                    "Ребро",
+                                    self.snap_radius * 0.35,
+                                );
+                                candidate(
+                                    scene::add(
+                                        part_origin,
+                                        scene::add(*a, scene::scale(edge, 0.5)),
+                                    ),
+                                    "Середина ребра",
+                                    self.snap_radius,
+                                );
+                            }
+                            candidate(scene::add(part_origin, *a), "Вершина", self.snap_radius);
+                            candidate(scene::add(part_origin, *b), "Вершина", self.snap_radius);
+                        }
+                    }
+                    if self.snap_step > 0. && self.snap.is_none() {
+                        let rounded = from.map(|v| (v / self.snap_step).round() * self.snap_step);
+                        let off_plane = geometry::dot(scene::sub(rounded, origin), normal);
+                        let target = scene::sub(rounded, scene::scale(normal, off_plane));
+                        if camera.project(rect, target).0.distance(pixel) <= self.snap_radius {
+                            self.snap = Some(Snap {
+                                from,
+                                target,
+                                name: "Сетка",
+                            });
+                        }
+                    }
+                    if let Some(snap) = self.snap {
+                        point = scene::sub(snap.target, part_origin);
                     }
                 }
                 self.placement = Some(Placement { point, ..initial });
@@ -882,8 +1083,10 @@ impl CutTool {
             Handle::Size(sx, sy) => {
                 let w = width + 2. * f32::from(sx) * geometry::dot(delta, u);
                 let h = height + 2. * f32::from(sy) * geometry::dot(delta, v);
-                self.width = width;
-                self.height = height;
+                if self.shape != Shape::Polygon {
+                    self.width = width;
+                    self.height = height;
+                }
                 if self.proportional || self.equal_sides() {
                     let use_height = sx == 0
                         || sy != 0 && ((h - height) / height).abs() > ((w - width) / width).abs();
@@ -923,6 +1126,96 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn releasing_the_center_handle_keeps_the_cut_on_each_surface() -> anyhow::Result<()> {
+        let mut project = crate::commands::Project::default();
+        commands::call(
+            &mut project,
+            &command("create_box", json!({"w":20,"d":20,"h":20})),
+        )?;
+        let part = project.part(1)?;
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(700., 560.));
+        for (inward, point, yaw, pitch) in [
+            ([0., 0., -1.], [10., 10., 20.], 0., -1.25),
+            ([0., 1., 0.], [10., 0., 10.], 0., -0.2),
+            (
+                [-1., 0., 0.],
+                [20., 10., 10.],
+                std::f32::consts::FRAC_PI_2,
+                -0.2,
+            ),
+        ] {
+            let placement = Placement { point, inward };
+            let camera = Camera {
+                center: [10.; 3],
+                yaw,
+                pitch,
+                distance: 60.,
+                ortho: true,
+            };
+            let [u, v, _] = geometry::cut_axes(inward, 0.)?;
+            for delta in [
+                scene::add(scene::scale(u, 3.), scene::scale(v, 2.)),
+                scene::scale(v, -3.),
+            ] {
+                let mut tool = CutTool {
+                    placement: Some(placement),
+                    ..CutTool::default()
+                };
+                let target = scene::add(point, delta);
+                let start = camera.project(rect, point).0;
+                let end = camera.project(rect, target).0;
+                let ctx = egui::Context::default();
+                let mut frame = |events| {
+                    let _ = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(rect),
+                            events,
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            egui::CentralPanel::default()
+                                .frame(egui::Frame::none())
+                                .show(ctx, |ui| {
+                                    let (response, painter) = ui.allocate_painter(
+                                        ui.available_size(),
+                                        egui::Sense::click_and_drag(),
+                                    );
+                                    tool.handles(
+                                        ui,
+                                        &painter,
+                                        &camera,
+                                        response.rect,
+                                        part,
+                                        None,
+                                        Theme::new(false),
+                                    );
+                                });
+                        },
+                    );
+                };
+                let button = |pos, pressed| egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                frame(vec![egui::Event::PointerMoved(start)]);
+                frame(vec![button(start, true)]);
+                frame(vec![egui::Event::PointerMoved(end)]);
+                frame(vec![button(end, false)]);
+                frame(vec![]);
+                let error = scene::sub(tool.placement.unwrap().point, target);
+                assert!(
+                    geometry::dot(error, error) < 0.001,
+                    "inward={inward:?}, error={error:?}"
+                );
+                assert!(!tool.dragging());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn corner_resize_and_inserted_vertex_change_the_real_contour() -> anyhow::Result<()> {
         let mut project = commands::Project::default();
         commands::call(
@@ -957,6 +1250,8 @@ mod tests {
             (screen(4., 4.), screen(6., 5.)),
             point,
             (Handle::Size(1, 1), place, [8., 8.], 0., 0.),
+            None,
+            false,
         );
         assert_eq!(tool.shape, Shape::Rectangle);
         assert!((tool.width - 12.).abs() < 0.001 && (tool.height - 10.).abs() < 0.001);
@@ -968,6 +1263,8 @@ mod tests {
             (screen(6., 0.), screen(8., 0.)),
             point,
             (Handle::Size(1, 0), place, size, 0., 0.),
+            None,
+            false,
         );
         assert!((tool.width / tool.height - 1.2).abs() < 0.001);
         let contour = tool.profile()?.profile.contour()?;
@@ -987,6 +1284,8 @@ mod tests {
             ),
             point,
             (Handle::Vertex(index), place, size, 0., 0.),
+            None,
+            false,
         );
         assert!(
             (tool.profile()?.profile.contour()?[index][1] - f64::from(middle[1] + 2.)).abs()

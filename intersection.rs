@@ -88,11 +88,15 @@ impl RayIndex {
     }
 
     pub fn hit(&self, origin: V3, ray: V3, nearest: &mut f32) {
-        self.search(&self.root, origin, ray, nearest);
+        self.hit_after(origin, ray, 0.01, nearest);
     }
 
-    fn search(&self, node: &Node, origin: V3, ray: V3, nearest: &mut f32) {
-        let (mut start, mut end) = (0_f32, *nearest);
+    pub fn hit_after(&self, origin: V3, ray: V3, minimum: f32, nearest: &mut f32) {
+        self.search(&self.root, origin, ray, minimum, nearest);
+    }
+
+    fn search(&self, node: &Node, origin: V3, ray: V3, minimum: f32, nearest: &mut f32) {
+        let (mut start, mut end) = (minimum, *nearest);
         for i in 0..3 {
             if ray[i].abs() < 1e-9 {
                 if origin[i] < node.bounds.lo[i] || origin[i] > node.bounds.hi[i] {
@@ -110,11 +114,13 @@ impl RayIndex {
         }
         if let Some(children) = &node.children {
             for child in children.iter() {
-                self.search(child, origin, ray, nearest);
+                self.search(child, origin, ray, minimum, nearest);
             }
         } else {
             for &i in &self.ids[node.range.clone()] {
-                if let Some(depth) = crate::scene::triangle_depth(origin, ray, self.mesh.tris[i]) {
+                if let Some(depth) =
+                    crate::scene::triangle_depth_after(origin, ray, self.mesh.tris[i], minimum)
+                {
                     *nearest = nearest.min(depth);
                 }
             }

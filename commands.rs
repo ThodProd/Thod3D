@@ -1,7 +1,7 @@
 //! Типизированные команды и транзакции редактора.
 use crate::{geometry, import, model::*, project_file};
 use anyhow::{bail, ensure, Context, Result};
-use schemars::{schema_for, JsonSchema};
+use schemars::{gen::SchemaSettings, JsonSchema};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -37,7 +37,10 @@ impl MeasureAnchor {
     }
 
     pub fn world(self, project: &Project) -> Option<V3> {
-        let part = project.part(self.id).ok().filter(|part| part.visible)?;
+        let part = project
+            .part(self.id)
+            .ok()
+            .filter(|part| project.is_visible(part))?;
         Some(crate::scene::add(part.pos, mat_vec(&part.xf, self.point)))
     }
 }
@@ -71,6 +74,8 @@ pub struct Group {
     pub id: u32,
     pub name: String,
     pub parent: Option<u32>,
+    #[serde(default)]
+    pub hidden: bool,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -81,6 +86,24 @@ pub struct Face {
 }
 
 impl Project {
+    pub fn group_visible(&self, mut group: Option<u32>) -> bool {
+        for _ in 0..=32 {
+            let Some(id) = group else { return true };
+            let Some(current) = self.groups.iter().find(|g| g.id == id) else {
+                return false;
+            };
+            if current.hidden {
+                return false;
+            }
+            group = current.parent;
+        }
+        false
+    }
+
+    pub fn is_visible(&self, part: &Part) -> bool {
+        part.visible && self.group_visible(part.group)
+    }
+
     pub fn add(&mut self, name: &str, kind: Kind, pos: V3) -> u32 {
         self.next_id += 1;
         self.parts.push(Part {
@@ -104,6 +127,7 @@ impl Project {
     pub fn add_group(&mut self, name: &str, parent: Option<u32>) -> u32 {
         self.next_id += 1;
         self.groups.push(Group {
+            hidden: false,
             id: self.next_id,
             name: name.into(),
             parent,
@@ -203,7 +227,7 @@ impl Project {
             let (lo, hi) = p.mesh.bounds();
             json!({ "id":p.id, "name":p.name, "group":p.group, "position":p.pos, "size_mm":p.mesh.size(),
                 "min_mm":std::array::from_fn::<_,3,_>(|i|lo[i]+p.pos[i]), "max_mm":std::array::from_fn::<_,3,_>(|i|hi[i]+p.pos[i]),
-                "visible":p.visible,"locked":p.locked,"parameters":p.kind,"holes":p.holes })
+                "visible":self.is_visible(p),"locked":p.locked,"parameters":p.kind,"holes":p.holes })
         }).collect();
         let face = self.face.and_then(|f| {
             let p = self.part(f.id).ok()?;
@@ -329,13 +353,13 @@ args!(GroupArgs {name:String,ids:Vec<u32>,parent:Option<u32>});
 args!(MoveGroup {ids:Vec<u32>,group:Option<u32>});
 args!(Parent {id:u32,parent:Option<u32>});
 args!(Extrude {points:Vec<[f64;2]>,height:f32});
-args!(Drill {id:u32,diameter:f32,depth:Option<f32>,point:Option<V3>,inward:Option<V3>});
+args!(Drill {id:u32,diameter:f32,depth:Option<f32>,limit:Option<geometry::CutLimit>,point:Option<V3>,inward:Option<V3>});
 args!(HoleEdit {id:u32,index:usize,diameter:f32,depth:Option<f32>,point:Option<V3>});
 args!(Resize {id:u32,w:Option<f32>,d:Option<f32>,h:Option<f32>,proportional:Option<bool>});
 args!(ConeArgs {r1:f32,r2:f32,h:f32,name:Option<String>});
 args!(TubeArgs {r_out:f32,r_in:f32,h:f32,name:Option<String>});
-args!(Pocket {id:u32,width:f32,height:f32,depth:Option<f32>,point:Option<V3>,inward:Option<V3>});
-args!(ProfileArgs {id:u32,point:V3,inward:V3,depth:Option<f32>,cut:geometry::ProfileCut});
+args!(Pocket {id:u32,width:f32,height:f32,depth:Option<f32>,limit:Option<geometry::CutLimit>,point:Option<V3>,inward:Option<V3>});
+args!(ProfileArgs {id:u32,point:Option<V3>,inward:Option<V3>,depth:Option<f32>,limit:Option<geometry::CutLimit>,cut:geometry::ProfileCut});
 args!(ProfileEdit {id:u32,index:usize,depth:Option<f32>,cut:geometry::ProfileCut});
 args!(CutLayer {
     id: u32,
@@ -376,7 +400,12 @@ pub fn registry() -> Vec<Command> {
         ($name:literal,$desc:literal,$effect:ident,$args:ident,$p:ident,$a:ident,$body:block $(, $defaults:expr)?) => {
             Command {
                 name:$name, description:$desc, effect:$effect,
-                schema:|| serde_json::to_value(schema_for!($args)).expect("command schema"),
+                schema:|| {
+                    let mut settings = SchemaSettings::draft07();
+                    settings.inline_subschemas = true;
+                    serde_json::to_value(settings.into_generator().into_root_schema_for::<$args>())
+                        .expect("command schema")
+                },
                 defaults: cmd!(@defaults $($defaults)?),
                 execute: |$p, raw| {
                     let $a: $args = serde_json::from_value(raw).context("Проверьте параметры команды")?;
@@ -396,7 +425,7 @@ pub fn registry() -> Vec<Command> {
         cmd!("select_part","Выбрать детали по списку ids",Selection,Ids,p,a,{p.select(a.ids)?;Ok("Выделение обновлено".into())}),
         cmd!("select_face","Выбрать треугольник и точку в локальных координатах детали",Selection,FaceArgs,p,a,{
             let part = p.part(a.id)?;
-            ensure!(part.visible && a.triangle < part.mesh.tris.len() && a.point.iter().all(|x| x.is_finite()), "Грань недоступна");
+            ensure!(p.is_visible(part) && a.triangle < part.mesh.tris.len() && a.point.iter().all(|x| x.is_finite()), "Грань недоступна");
             p.select(vec![a.id])?;
             p.bed_target = None;
             p.face = Some(Face {id:a.id,triangle:a.triangle,point:a.point});
@@ -502,6 +531,10 @@ pub fn registry() -> Vec<Command> {
             p.get(a.id)?.visible=a.visible;
             Ok(format!("Видимость детали #{} изменена",a.id))
         }),
+        cmd!("set_group_visible","Показать или скрыть группу и её содержимое",Edit,Visible,p,a,{
+            p.groups.iter_mut().find(|group| group.id == a.id).context("Группа не найдена")?.hidden = !a.visible;
+            Ok("Видимость группы изменена".into())
+        }),
         cmd!("set_locked","Заблокировать или разблокировать деталь",Edit,Locked,p,a,{
             p.get(a.id)?.locked=a.locked;
             Ok(format!("Блокировка детали #{} изменена",a.id))
@@ -589,11 +622,13 @@ pub fn registry() -> Vec<Command> {
             ensure!(!a.ids.is_empty(),"Выберите детали");
             for id in &a.ids { p.part(*id)?; }
             for part in &mut p.parts { part.visible=a.ids.contains(&part.id); }
+            for group in &mut p.groups { group.hidden=false; }
             p.select(a.ids)?;
             Ok("Выделение изолировано".into())
         }),
         cmd!("show_all","Показать все детали",Edit,Empty,p,_a,{
             for part in &mut p.parts { part.visible=true; }
+            for group in &mut p.groups { group.hidden=false; }
             Ok("Показаны все детали".into())
         }),
         cmd!("group","Создать группу и поместить в неё детали. parent — родительская группа",Edit,GroupArgs,p,a,{
@@ -637,53 +672,67 @@ pub fn registry() -> Vec<Command> {
             p.get(id)?.mesh=m.into();p.select(vec![id])?;
             Ok(format!("Контур выдавлен, деталь #{id}"))
         }, |_|json!({"points":[[0,0],[30,0],[30,20],[0,20]],"height":10})),
-        cmd!("drill","Высверлить отверстие, диаметр мм. Для сквозного depth=null, для глухого глубина мм. Без point/inward используется точка выбранной грани. Явные координаты локальные",Edit,Drill,p,a,{
+        cmd!("drill","Круглое отверстие diameter в мм. point и inward независимо переопределяют точку и направление выбранной грани. point в координатах сетки детали. depth в мм, null для сквозного, либо limit: {remaining_mm:0.5}, {remaining_percent:10} или \"to_opposite\"",Edit,Drill,p,a,{
             let face=p.face.filter(|face|face.id==a.id);
             let part=p.edit(a.id)?;
-            let (point,inward)=match (a.point,a.inward) {
-                (Some(point),Some(axis))=>(point,axis),
-                (None,None)=>{
-                    let face=face.context("Выберите точку грани на сцене или укажите point и inward")?;
-                    (face.point,normal(part.mesh.tris.get(face.triangle).context("Грань уже изменилась")?).map(|x|-x))
-                }
-                _=>bail!("Укажите одновременно point и inward"),
-            };
-            add_cut(part, point, inward, a.depth, a.diameter, None)?;
+            let (point,inward)=cut_placement(part, face, a.point, a.inward)?;
+            let circle=geometry::ProfileCut{profile:geometry::Profile::Ellipse{width:a.diameter,height:a.diameter},angle:0.,pull:None};
+            let depth=resolve_cut_depth(part, point, inward, a.depth, a.limit, &circle)?;
+            add_cut(part, point, inward, depth, a.diameter, None)?;
             p.face=None;
-            Ok(format!("Деталь #{}: отверстие Ø{} мм, {}",a.id,a.diameter,a.depth.map_or_else(||"сквозное".into(),|d|format!("глубина {d} мм"))))
+            Ok(format!("Деталь #{}: отверстие Ø{} мм, {}",a.id,a.diameter,depth.map_or_else(||"сквозное".into(),|d|format!("глубина {d} мм"))))
         }, |id|json!({"id":id,"diameter":5,"depth":null})),
         cmd!("cut_pocket","Вырезать прямоугольник width×height мм в выбранной точке грани. Для сквозного depth=null, иначе глубина мм",Edit,Pocket,p,a,{
             let face=p.face.filter(|face|face.id==a.id);
             let part=p.edit(a.id)?;
-            let (point,inward)=match (a.point,a.inward) {
-                (Some(point),Some(dir))=>(point,dir),
-                (None,None)=>{
-                    let face=face.context("Выберите точку грани на сцене или укажите point и inward")?;
-                    (face.point,normal(part.mesh.tris.get(face.triangle).context("Грань уже изменилась")?).map(|x|-x))
-                }
-                _=>bail!("Укажите одновременно point и inward"),
-            };
+            let (point,inward)=cut_placement(part, face, a.point, a.inward)?;
             let cut=geometry::ProfileCut{profile:geometry::Profile::Rectangle{width:a.width,height:a.height,radius:0.},angle:0.,pull:None};
-            add_cut(part,point,inward,a.depth,0.,Some(cut))?; p.face=None;
-            Ok(format!("Деталь #{}: прямоугольный вырез {}×{} мм, {}",a.id,a.width,a.height,a.depth.map_or_else(||"сквозной".into(),|d|format!("глубина {d} мм"))))
+            let depth=resolve_cut_depth(part, point, inward, a.depth, a.limit, &cut)?;
+            add_cut(part,point,inward,depth,0.,Some(cut))?; p.face=None;
+            Ok(format!("Деталь #{}: прямоугольный вырез {}×{} мм, {}",a.id,a.width,a.height,depth.map_or_else(||"сквозной".into(),|d|format!("глубина {d} мм"))))
         }, |id|json!({"id":id,"width":20,"height":10,"depth":null})),
-        cmd!("cut_profile","Профиль от локальной точки point по оси inward. depth в мм или null для сквозного. cut.pull задаёт ход профиля: положительный наружу, отрицательный внутрь",Edit,ProfileArgs,p,a,{
+        cmd!("cut_profile","Вырез по профилю, для овала cut.profile={shape:ellipse,width:12,height:6}. point и inward независимо переопределяют размещение на выбранной грани. depth в мм, null для сквозного, либо limit: {remaining_mm:0.5}, {remaining_percent:10} или \"to_opposite\". cut.pull задаёт ход профиля: положительный наружу, отрицательный внутрь",Edit,ProfileArgs,p,a,{
+            let face=p.face.filter(|face|face.id==a.id);
+            let part=p.edit(a.id)?;
+            let (point,inward)=cut_placement(part,face,a.point,a.inward)?;
+            let depth=resolve_cut_depth(part,point,inward,a.depth,a.limit,&a.cut)?;
             let additive=a.cut.pull.as_ref().is_some_and(|pull|pull.distance>0.);
-            add_cut(p.edit(a.id)?,a.point,a.inward,a.depth,0.,Some(a.cut))?;
+            add_cut(part,point,inward,depth,0.,Some(a.cut))?;
             p.face=None;
             Ok(format!("Деталь #{}: {}",a.id,if additive {"выдавливание профиля"} else {"вырез по профилю"}))
         }),
         cmd!("edit_profile_cut","Изменить форму, угол или глубину сохранённого выреза. index начинается с 0",Edit,ProfileEdit,p,a,{
             let part=p.edit(a.id)?;
-            let cut=part.holes.get_mut(a.index).context("Вырез не найден")?;
-            ensure!(cut.profile.is_some(), "Для круглого отверстия используйте edit_hole");
-            cut.profile=Some(a.cut);cut.depth=a.depth;
+            let cut=part.holes.get(a.index).context("Вырез не найден")?;
+            let old=cut.profile.as_ref().context("Для круглого отверстия используйте edit_hole")?;
+            if let Some(index)=cut.mirror_peer {
+                let angle_delta=a.cut.angle-old.angle;
+                let peer=part.holes.get_mut(index).context("Связанный вырез не найден")?;
+                let angle=peer.profile.as_ref().context("Связанный профиль не найден")?.angle-angle_delta;
+                peer.profile=Some(a.cut.reflected(angle));
+                peer.depth=a.depth;
+            }
+            part.holes[a.index].profile=Some(a.cut);
+            part.holes[a.index].depth=a.depth;
             part.rebuild()?;p.face=None;
             Ok("Вырез обновлён".into())
         }),
+        cmd!("link_profile_cuts","Связать два последних зеркальных профильных выреза детали",Edit,Id,p,a,{
+            let part=p.edit(a.id)?;
+            let first=part.holes.len().checked_sub(2).context("Нужны два профильных выреза")?;
+            let second=first+1;
+            ensure!(part.holes[first..].iter().all(|hole| hole.profile.is_some() && hole.mirror_peer.is_none()), "Оба профиля должны быть без связи");
+            part.holes[first].mirror_peer=Some(second);
+            part.holes[second].mirror_peer=Some(first);
+            Ok("Зеркальные профили связаны".into())
+        }),
         cmd!("set_cut_layer","Включить или отключить отдельный слой выреза и пересобрать деталь",Edit,CutLayer,p,a,{
             let part=p.edit(a.id)?;
-            part.holes.get_mut(a.index).context("Слой выреза не найден")?.enabled=a.enabled;
+            let hole=part.holes.get_mut(a.index).context("Слой выреза не найден")?;
+            hole.enabled=a.enabled;
+            if let Some(peer)=hole.mirror_peer {
+                part.holes.get_mut(peer).context("Связанный вырез не найден")?.enabled=a.enabled;
+            }
             part.rebuild()?;p.face=None;
             Ok(if a.enabled { "Слой включён" } else { "Слой скрыт" }.into())
         }),
@@ -881,6 +930,58 @@ fn bake(part: &mut Part, mesh: Mesh) {
     part.holes.clear();
     part.xf = IDENTITY;
 }
+fn cut_placement(
+    part: &Part,
+    face: Option<Face>,
+    point: Option<V3>,
+    inward: Option<V3>,
+) -> Result<(V3, V3)> {
+    let point = point
+        .or_else(|| face.map(|face| face.point))
+        .context("Выберите поверхность или укажите точку выреза point")?;
+    ensure!(
+        point.into_iter().all(f32::is_finite),
+        "Некорректная точка выреза"
+    );
+    let direction = match inward {
+        Some(direction) => direction,
+        None => {
+            let face = face.context("Выберите поверхность или укажите направление inward")?;
+            let triangle = part
+                .mesh
+                .tris
+                .get(face.triangle)
+                .context("Грань уже изменилась")?;
+            normal(triangle).map(|component| -component)
+        }
+    };
+    Ok((point, geometry::unit(direction)?))
+}
+
+fn resolve_cut_depth(
+    part: &Part,
+    point: V3,
+    inward: V3,
+    depth: Option<f32>,
+    limit: Option<geometry::CutLimit>,
+    cut: &geometry::ProfileCut,
+) -> Result<Option<f32>> {
+    match limit {
+        None => Ok(depth),
+        Some(limit) => {
+            ensure!(
+                depth.is_none(),
+                "Задайте либо глубину, либо ограничение по толщине"
+            );
+            Ok(Some(limit.resolve(
+                part.mesh.clone(),
+                point,
+                inward,
+                cut,
+            )?))
+        }
+    }
+}
 fn add_cut(
     part: &mut Part,
     point: V3,
@@ -897,6 +998,7 @@ fn add_cut(
         frame: part.xf,
         profile,
         enabled: true,
+        mirror_peer: None,
     };
     let result = geometry::drill(&part.mesh, &hole)?;
     if matches!(part.kind, Kind::Imported) && part.base.is_none() {
@@ -1061,7 +1163,7 @@ fn export(p: &Project, a: Export) -> Result<String> {
             .into_iter()
             .map(|id| p.part(id))
             .collect::<Result<_>>()?,
-        None => p.parts.iter().filter(|p| p.visible).collect(),
+        None => p.parts.iter().filter(|part| p.is_visible(part)).collect(),
     };
     ensure!(!parts.is_empty(), "Нет деталей для экспорта");
     let separate = a.separate.unwrap_or(false);
