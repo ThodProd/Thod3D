@@ -10,6 +10,8 @@ pub struct Hole {
     pub inward: V3,
     pub diameter: f32,
     pub depth: Option<f32>,
+    #[serde(default = "crate::model::identity_xf")]
+    pub frame: crate::model::M3,
 }
 
 pub fn vertex_key(p: V3) -> [i64; 3] {
@@ -152,6 +154,72 @@ pub fn drill(input: &Mesh, hole: &Hole) -> Result<Mesh> {
     ensure!(
         out.volume() < base.volume() - 1e-5,
         "Отверстие не пересекает выбранную деталь"
+    );
+    mesh(&out)
+}
+
+/// Прямоугольный вырез width × height мм вокруг точки грани; inward — внутрь детали.
+pub fn pocket(
+    input: &Mesh,
+    point: V3,
+    inward: V3,
+    width: f32,
+    height: f32,
+    depth: Option<f32>,
+) -> Result<Mesh> {
+    ensure!(
+        width.is_finite() && width > 0. && height.is_finite() && height > 0.,
+        "Ширина и высота выреза должны быть положительными"
+    );
+    let axis = unit(inward)?;
+    // Для верхних и нижних граней ширина идёт вдоль X, для стенок — по горизонтали.
+    let u = unit(cross(
+        if axis[2].abs() > 0.9 {
+            [0., 1., 0.]
+        } else {
+            [0., 0., 1.]
+        },
+        axis,
+    ))?;
+    let v = cross(axis, u);
+    let [lo, hi] = [input.bounds().0, input.bounds().1];
+    let reach = (0..8)
+        .map(|i| {
+            dot(
+                std::array::from_fn(|k| (if i & (1 << k) == 0 { lo[k] } else { hi[k] }) - point[k]),
+                axis,
+            )
+        })
+        .collect::<Vec<_>>();
+    let (start, end) = match depth {
+        Some(d) => {
+            ensure!(d.is_finite() && d > 0., "Глубина должна быть положительной");
+            (-0.05, d)
+        }
+        None => (
+            reach.iter().fold(0., |a, b| b.min(a)) - 0.05,
+            reach.iter().fold(0., |a, b| b.max(a)) + 0.05,
+        ),
+    };
+    let mut tool = Mesh::default();
+    tool.add_box(
+        [-width / 2., -height / 2., start],
+        [width / 2., height / 2., end],
+        false,
+        false,
+    );
+    for tri in &mut tool.tris {
+        for p in tri.iter_mut() {
+            let [x, y, z] = *p;
+            *p = std::array::from_fn(|i| point[i] + u[i] * x + v[i] * y + axis[i] * z);
+        }
+    }
+    let base = solid(input)?;
+    let out = base.difference(&solid(&tool)?);
+    out.status()?;
+    ensure!(
+        out.volume() < base.volume() - 1e-5,
+        "Вырез не пересекает выбранную деталь"
     );
     mesh(&out)
 }

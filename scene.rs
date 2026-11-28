@@ -40,7 +40,12 @@ impl Camera {
     }
     pub fn orbit(&mut self, delta: Vec2) {
         self.yaw = (self.yaw + delta.x * 0.008).rem_euclid(std::f32::consts::TAU);
-        self.pitch = (self.pitch + delta.y * 0.008).clamp(-std::f32::consts::FRAC_PI_2, 0.);
+        let limit = if self.pitch > 0. {
+            std::f32::consts::FRAC_PI_2
+        } else {
+            0.
+        };
+        self.pitch = (self.pitch + delta.y * 0.008).clamp(-std::f32::consts::FRAC_PI_2, limit);
     }
     pub fn pan(&mut self, rect: Rect, delta: Vec2) {
         self.center = sub(self.center, self.drag(rect, delta));
@@ -192,6 +197,7 @@ pub fn handles(camera: &Camera, rect: Rect, part: &Part, offset: V3) -> Vec<Hand
     handles
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn hole_guide(
     painter: &egui::Painter,
     camera: &Camera,
@@ -199,6 +205,7 @@ pub fn hole_guide(
     part: &Part,
     face: Face,
     diameter: f32,
+    depth: Option<f32>,
     color: Color32,
 ) {
     let Some(tri) = part.mesh.tris.get(face.triangle) else {
@@ -215,14 +222,31 @@ pub fn hole_guide(
     };
     let v = cross(n, u);
     let center = add(face.point, part.pos);
-    let ring = (0..=48)
-        .map(|i| {
-            let (sin, cos) = (i as f32 * std::f32::consts::TAU / 48.).sin_cos();
-            let offset = scale(add(scale(u, cos), scale(v, sin)), diameter * 0.5);
-            camera.project(rect, add(center, offset)).0
-        })
-        .collect();
-    painter.add(egui::Shape::line(ring, Stroke::new(2.0_f32, color)));
+    // Для сквозного отверстия показываем направление стрелкой длиной в 1.5 диаметра.
+    let reach = depth.unwrap_or(diameter * 1.5);
+    let ring = |shift: f32| -> Vec<Pos2> {
+        let base = add(center, scale(n, -shift));
+        (0..=48)
+            .map(|i| {
+                let (sin, cos) = (i as f32 * std::f32::consts::TAU / 48.).sin_cos();
+                let offset = scale(add(scale(u, cos), scale(v, sin)), diameter * 0.5);
+                camera.project(rect, add(base, offset)).0
+            })
+            .collect()
+    };
+    let top = ring(0.);
+    let bottom = ring(reach);
+    let thin = Stroke::new(1.2_f32, color.gamma_multiply(0.8));
+    for q in [0, 12, 24, 36] {
+        painter.line_segment([top[q], bottom[q]], thin);
+    }
+    if depth.is_some() {
+        painter.add(egui::Shape::line(bottom, thin));
+    }
+    let tip = camera.project(rect, add(center, scale(n, -reach))).0;
+    let start = camera.project(rect, center).0;
+    painter.arrow(start, tip - start, Stroke::new(1.6_f32, color));
+    painter.add(egui::Shape::line(top, Stroke::new(2.0_f32, color)));
 }
 
 pub fn draw(
@@ -267,6 +291,7 @@ pub fn draw(
             }
         }
     }
+    rulers(painter, rect, theme, camera, step, grid_start, grid_left);
     if let Some(gpu) = gpu {
         gpu.draw(painter, rect, project, theme, camera, hit, moving);
     } else {
@@ -382,7 +407,9 @@ pub fn draw(
         let label_rect = Rect::from_min_size(origin, label.size()).expand2(egui::vec2(6., 3.));
         painter.rect_filled(label_rect, 6., theme.main);
         painter.galley(origin, label, theme.text);
+        dimensions(painter, rect, theme, camera, pos, lo, hi);
     }
+    axis_triad(painter, camera, rect, theme);
     painter.text(
         rect.left_bottom() + egui::vec2(12., -8.),
         Align2::LEFT_BOTTOM,
@@ -390,6 +417,198 @@ pub fn draw(
         FontId::proportional(12.),
         theme.muted,
     );
+}
+
+const AXIS_COLORS: [Color32; 3] = [
+    Color32::from_rgb(197, 68, 69),
+    Color32::from_rgb(37, 138, 90),
+    Color32::from_rgb(70, 120, 215),
+];
+
+/// Число в мм без хвостовых нулей: 12, 0.5, 0.005.
+fn fmt_mm(v: f32) -> String {
+    let s = format!("{v:.3}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s.is_empty() || s == "-" || s == "-0" {
+        "0".into()
+    } else {
+        s.into()
+    }
+}
+
+fn fmt_dim(mm: f32) -> String {
+    let s = format!("{mm:.1}");
+    s.strip_suffix(".0").unwrap_or(&s).to_string()
+}
+
+/// Оси X/Y на столе и подписи делений в мм вдоль них.
+fn rulers(
+    painter: &egui::Painter,
+    rect: Rect,
+    theme: Theme,
+    camera: &Camera,
+    step: f32,
+    start: f32,
+    left: f32,
+) {
+    let reach = 20. * step;
+    let center = camera.center;
+    for (a, b, color, visible) in [
+        (
+            [start - reach, 0., 0.],
+            [start + reach, 0., 0.],
+            AXIS_COLORS[0],
+            left.abs() <= reach,
+        ),
+        (
+            [0., left - reach, 0.],
+            [0., left + reach, 0.],
+            AXIS_COLORS[1],
+            start.abs() <= reach,
+        ),
+    ] {
+        let [pa, pb] = [a, b].map(|p| camera.project(rect, p));
+        if visible && pa.1 > 0.01 && pb.1 > 0.01 {
+            painter.line_segment(
+                [pa.0, pb.0],
+                Stroke::new(1.6_f32, color.gamma_multiply(0.85)),
+            );
+        }
+    }
+    // Подписи идут вдоль осей, а если оси далеко от центра вида — вдоль края сетки.
+    let axis_y = if center[1].abs() < 12. * step {
+        0.
+    } else {
+        left
+    };
+    let axis_x = if center[0].abs() < 12. * step {
+        0.
+    } else {
+        start
+    };
+    for i in -20..=20 {
+        if i % 5 != 0 {
+            continue;
+        }
+        let x = start + i as f32 * step;
+        let y = left + i as f32 * step;
+        for (p, text) in [([x, axis_y, 0.], fmt_mm(x)), ([axis_x, y, 0.], fmt_mm(y))] {
+            let (pos, depth) = camera.project(rect, p);
+            if depth > 0.01 && rect.contains(pos) {
+                painter.text(
+                    pos + egui::vec2(0., 8.),
+                    Align2::CENTER_TOP,
+                    text,
+                    FontId::proportional(10.),
+                    theme.muted,
+                );
+            }
+        }
+    }
+}
+
+/// Размерная линия между двумя мировыми точками с подписью в мм.
+fn dimension(
+    painter: &egui::Painter,
+    rect: Rect,
+    theme: Theme,
+    camera: &Camera,
+    a: V3,
+    b: V3,
+    color: Color32,
+) {
+    let ((pa, da), (pb, db)) = (camera.project(rect, a), camera.project(rect, b));
+    if da <= 0.01 || db <= 0.01 {
+        return;
+    }
+    let span = sub(b, a);
+    let mm = dot(span, span).sqrt();
+    painter.line_segment([pa, pb], Stroke::new(1.6_f32, color));
+    for p in [pa, pb] {
+        painter.circle_filled(p, 3., color);
+    }
+    let mid = pa + (pb - pa) * 0.5;
+    let label = painter.layout_no_wrap(
+        format!("{} мм", fmt_dim(mm)),
+        FontId::proportional(12.),
+        theme.text,
+    );
+    let origin = mid - label.size() * 0.5;
+    let bg = Rect::from_min_size(origin, label.size()).expand2(egui::vec2(5., 2.));
+    painter.rect_filled(bg, 5., theme.main);
+    painter.rect_stroke(bg, 5., Stroke::new(1.0_f32, color));
+    painter.galley(origin, label, theme.text);
+}
+
+/// Три размера выделенной детали (X, Y, Z) на сторонах, обращённых к камере.
+fn dimensions(
+    painter: &egui::Painter,
+    rect: Rect,
+    theme: Theme,
+    camera: &Camera,
+    pos: V3,
+    lo: V3,
+    hi: V3,
+) {
+    let (_, _, forward) = camera.axes();
+    let span = (0..3).map(|k| hi[k] - lo[k]).fold(0., f32::max);
+    if span <= 0. {
+        return;
+    }
+    let off = span * 0.08;
+    let near_hi = |k: usize| forward[k] < 0.;
+    let edge = |k: usize| pos[k] + if near_hi(k) { hi[k] } else { lo[k] };
+    let side = |k: usize| if near_hi(k) { off } else { -off };
+    let z0 = pos[2] + lo[2];
+    let (ex, ey) = (edge(0), edge(1));
+    let (sx, sy) = (side(0), side(1));
+    dimension(
+        painter,
+        rect,
+        theme,
+        camera,
+        [pos[0] + lo[0], ey + sy, z0],
+        [pos[0] + hi[0], ey + sy, z0],
+        AXIS_COLORS[0],
+    );
+    dimension(
+        painter,
+        rect,
+        theme,
+        camera,
+        [ex + sx, pos[1] + lo[1], z0],
+        [ex + sx, pos[1] + hi[1], z0],
+        AXIS_COLORS[1],
+    );
+    dimension(
+        painter,
+        rect,
+        theme,
+        camera,
+        [ex + sx, ey + sy, z0],
+        [ex + sx, ey + sy, pos[2] + hi[2]],
+        AXIS_COLORS[2],
+    );
+}
+
+/// Маленький индикатор осей в правом нижнем углу: X красная, Y зелёная, Z синяя (вверх).
+fn axis_triad(painter: &egui::Painter, camera: &Camera, rect: Rect, theme: Theme) {
+    let (right, up, _) = camera.axes();
+    let origin = rect.right_bottom() + egui::vec2(-58., -54.);
+    for (k, name) in ["X", "Y", "Z"].into_iter().enumerate() {
+        let mut axis = [0.; 3];
+        axis[k] = 1.;
+        let d = egui::vec2(dot(axis, right), -dot(axis, up)) * 30.;
+        painter.line_segment([origin, origin + d], Stroke::new(2.2_f32, AXIS_COLORS[k]));
+        painter.text(
+            origin + d + d.normalized() * 9.,
+            Align2::CENTER_CENTER,
+            name,
+            FontId::proportional(12.),
+            AXIS_COLORS[k],
+        );
+    }
+    painter.circle_filled(origin, 2.5, theme.text);
 }
 
 pub fn view_projection(camera: &Camera, rect: Rect) -> [[f32; 4]; 4] {

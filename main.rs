@@ -135,6 +135,8 @@ struct HoleInput {
     diameter: f32,
     depth: f32,
     through: bool,
+    width: f32,
+    height: f32,
 }
 
 impl Default for HoleInput {
@@ -143,6 +145,8 @@ impl Default for HoleInput {
             diameter: 5.,
             depth: 3.,
             through: true,
+            width: 20.,
+            height: 10.,
         }
     }
 }
@@ -197,6 +201,8 @@ struct App {
     measure_start: Option<V3>,
     snap: f32,
     fit_preview: bool,
+    size_input: Option<PositionInput>,
+    size_lock: bool,
 }
 
 impl App {
@@ -246,6 +252,8 @@ impl App {
             measure_start: None,
             snap: 0.,
             fit_preview: false,
+            size_input: None,
+            size_lock: true,
         }
     }
 
@@ -1143,8 +1151,70 @@ impl App {
         }
     }
 
+    fn size_fields(&mut self, ui: &mut egui::Ui, id: u32, size: V3) {
+        let shown = size.map(|v| format!("{v:.2}"));
+        if self
+            .size_input
+            .as_ref()
+            .is_none_or(|field| field.id != id || field.position != size)
+        {
+            self.size_input = Some(PositionInput {
+                id,
+                position: size,
+                values: shown.clone(),
+            });
+        }
+        let field = self.size_input.as_mut().expect("size initialized");
+        ui.add_space(4.);
+        ui.label("Размер, мм");
+        let mut commit = false;
+        egui::Grid::new("size-fields")
+            .spacing([8., 6.])
+            .show(ui, |ui| {
+                for (name, value) in ["X · ширина", "Y · глубина", "Z · высота"]
+                    .into_iter()
+                    .zip(&mut field.values)
+                {
+                    let label = ui.label(name);
+                    let input = ui
+                        .add(egui::TextEdit::singleline(value).desired_width(96.))
+                        .labelled_by(label.id);
+                    if input.lost_focus()
+                        || input.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    {
+                        commit = true;
+                    }
+                    if input.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        commit = false;
+                    }
+                    ui.end_row();
+                }
+            });
+        let texts = field.values.clone();
+        ui.checkbox(&mut self.size_lock, "Сохранять пропорции");
+        if commit && texts != shown {
+            let parsed = texts
+                .iter()
+                .map(|text| text.trim().replace(',', ".").parse::<f32>())
+                .collect::<Result<Vec<_>, _>>();
+            self.size_input = None;
+            match parsed {
+                Ok(values) if values.iter().all(|x| x.is_finite() && *x > 0. && *x <= 1e6) => {
+                    let mut args = json!({"id": id, "proportional": self.size_lock});
+                    for (k, key) in ["w", "d", "h"].into_iter().enumerate() {
+                        if texts[k] != shown[k] {
+                            args[key] = json!(values[k]);
+                        }
+                    }
+                    self.run(command("resize_part", args));
+                }
+                _ => self.set_status("Введите размеры положительным числом в миллиметрах"),
+            }
+        }
+    }
+
     fn hole_panel(&mut self, ui: &mut egui::Ui, palette: Theme, enabled: bool) {
-        ui.label(RichText::new("Вырезать отверстие").strong().size(17.));
+        ui.label(RichText::new("Отверстие и вырез").strong().size(17.));
         let face = self.project.face;
         let editable = face.is_some_and(|f| {
             self.project
@@ -1152,13 +1222,34 @@ impl App {
                 .is_ok_and(|p| !p.locked && p.visible)
         });
         if face.is_none() {
-            ui.label("Щёлкните по грани в точке центра отверстия.");
+            ui.label("1. Наведите на деталь — кольцо покажет будущее отверстие.");
+            ui.label("2. Щёлкните, чтобы отметить центр.");
         } else if !editable {
             ui.label("Выберите видимую разблокированную деталь.");
         } else {
-            ui.label("✚ Центр отмечен на сцене");
+            ui.label("✚ Центр отмечен. Выберите размер и нажмите «Просверлить».");
         }
         ui.add_enabled_ui(enabled, |ui| {
+            ui.label("Стандартные диаметры под винт");
+            ui.horizontal_wrapped(|ui| {
+                for (label, d) in [
+                    ("M3", 3.4_f32),
+                    ("M4", 4.5),
+                    ("M5", 5.5),
+                    ("M6", 6.6),
+                    ("Ø8", 8.),
+                    ("Ø10", 10.),
+                    ("Ø12", 12.),
+                ] {
+                    if ui
+                        .small_button(label)
+                        .on_hover_text(format!("Диаметр {d} мм"))
+                        .clicked()
+                    {
+                        self.hole_input.diameter = d;
+                    }
+                }
+            });
             ui.horizontal(|ui| {
                 ui.label("Диаметр");
                 ui.add(
@@ -1183,21 +1274,62 @@ impl App {
                     );
                 });
             }
+            let depth = (!self.hole_input.through).then_some(self.hole_input.depth);
+            let apply = ui
+                .add_enabled(editable, chrome::primary("Просверлить", palette))
+                .on_hover_text("Сразу сделать отверстие. Отменить можно через Ctrl+Z")
+                .clicked();
+            let want_preview = ui
+                .add_enabled(editable, egui::Button::new("Предпросмотр"))
+                .clicked();
+            if let Some(face) = face.filter(|_| apply || want_preview) {
+                let call = command(
+                    "drill",
+                    json!({"id":face.id,"diameter":self.hole_input.diameter,"depth":depth}),
+                );
+                if apply {
+                    self.run(call);
+                } else {
+                    self.preview(vec![call], true);
+                }
+            }
+            ui.separator();
+            ui.label(RichText::new("Прямоугольный вырез").strong());
+            ui.horizontal(|ui| {
+                ui.label("Ширина");
+                ui.add(
+                    egui::DragValue::new(&mut self.hole_input.width)
+                        .range(0.1..=100000.)
+                        .speed(0.2)
+                        .suffix(" мм"),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label("Высота");
+                ui.add(
+                    egui::DragValue::new(&mut self.hole_input.height)
+                        .range(0.1..=100000.)
+                        .speed(0.2)
+                        .suffix(" мм"),
+                );
+            });
+            ui.label(
+                RichText::new("Глубина берётся из настроек выше (сквозной или глухой).")
+                    .color(palette.muted),
+            );
             if ui
-                .add_enabled(editable, chrome::primary("Предпросмотр отверстия", palette))
+                .add_enabled(editable, egui::Button::new("Вырезать прямоугольник"))
                 .clicked()
             {
                 if let Some(face) = face {
-                    self.preview(
-                        vec![command(
-                            "drill",
-                            json!({"id":face.id,"diameter":self.hole_input.diameter,
-                        "depth":(!self.hole_input.through).then_some(self.hole_input.depth)}),
-                        )],
-                        true,
-                    );
+                    self.run(command(
+                        "cut_pocket",
+                        json!({"id":face.id,"width":self.hole_input.width,
+                               "height":self.hole_input.height,"depth":depth}),
+                    ));
                 }
             }
+            ui.add_space(4.);
             if ui.button("Закрыть инструмент").clicked() {
                 self.hole_mode = false;
             }
@@ -1227,6 +1359,7 @@ impl App {
         ui.label(RichText::new(&p.name).strong().size(17.));
         ui.label(RichText::new(format!("{w:.2} × {d:.2} × {h:.2} мм")).color(palette.muted));
         ui.add_enabled_ui(enabled && !locked, |ui| self.position_fields(ui, id, pos));
+        ui.add_enabled_ui(enabled && !locked, |ui| self.size_fields(ui, id, [w, d, h]));
         if let Some(face) = self.project.face.filter(|face| face.id == id) {
             let [a, b, c] = scene::add(face.point, pos);
             ui.label(
@@ -1439,6 +1572,88 @@ impl App {
             },
         );
     }
+    /// Плавающая панель над сценой: поворот, отражение и частые действия одним щелчком.
+    fn quick_bar(&mut self, ui: &mut egui::Ui, rect: egui::Rect, id: u32, palette: Theme) {
+        let mut call: Option<Call> = None;
+        egui::Area::new(egui::Id::new("quick-bar"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(rect.left_top() + egui::vec2(12., 12.))
+            .show(ui.ctx(), |ui| {
+                egui::Frame::none()
+                    .fill(palette.main)
+                    .rounding(10.)
+                    .stroke(egui::Stroke::new(1.0_f32, palette.border))
+                    .inner_margin(10.)
+                    .show(ui, |ui| {
+                        ui.collapsing(
+                            RichText::new("Быстрые действия").strong(),
+                            |ui| {
+                                egui::Grid::new("quick-grid").spacing([6., 6.]).show(ui, |ui| {
+                                ui.label("");
+                                ui.label(RichText::new("Повернуть").color(palette.muted));
+                                ui.label("");
+                                ui.label(RichText::new("Отразить").color(palette.muted));
+                                ui.end_row();
+                                for (axis, name, hint) in [
+                                    (0, "X", "вправо"),
+                                    (1, "Y", "вглубь"),
+                                    (2, "Z", "вверх"),
+                                ] {
+                                    ui.label(format!("{name} · {hint}"));
+                                    for degrees in [-90, 90] {
+                                        if ui
+                                            .button(format!("{degrees:+}°"))
+                                            .on_hover_text(format!(
+                                                "Повернуть вокруг оси {name} на {degrees}°"
+                                            ))
+                                            .clicked()
+                                        {
+                                            call = Some(command(
+                                                "rotate_part",
+                                                json!({"id":id,"axis":axis,"degrees":degrees}),
+                                            ));
+                                        }
+                                    }
+                                    if ui
+                                        .button(format!("Зеркало {name}"))
+                                        .on_hover_text(format!(
+                                            "Отразить деталь зеркально по оси {name}"
+                                        ))
+                                        .clicked()
+                                    {
+                                        call = Some(command(
+                                            "mirror_part",
+                                            json!({"id":id,"axis":axis}),
+                                        ));
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                                ui.add_space(4.);
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .button("На стол")
+                                        .on_hover_text("Опустить деталь на сетку (Z = 0)")
+                                        .clicked()
+                                    {
+                                        call = Some(command("drop_to_bed", json!({"id":id})));
+                                    }
+                                    if ui.button("Копия").clicked() {
+                                        call = Some(command("duplicate_part", json!({"id":id})));
+                                    }
+                                    if ui.button("Удалить").clicked() {
+                                        call = Some(command("delete_part", json!({"id":id})));
+                                    }
+                                });
+                            },
+                        );
+                    });
+            });
+        if let Some(call) = call {
+            self.run(call);
+        }
+    }
+
     fn viewport(&mut self, ui: &mut egui::Ui, palette: Theme, enabled: bool) {
         egui::Frame::none()
             .fill(palette.main)
@@ -1452,6 +1667,9 @@ impl App {
                                 ("Цилиндр", "create_cylinder"),
                                 ("Сфера", "create_sphere"),
                                 ("Корпус и крышка", "make_enclosure"),
+                                ("Конус", "create_cone"),
+                                ("Труба", "create_tube"),
+                                ("Клин (пандус)", "create_wedge"),
                                 ("Эскиз с выдавливанием", "extrude_sketch"),
                             ] {
                                 self.menu_tool(ui, label, name, false);
@@ -1469,6 +1687,9 @@ impl App {
                             ("Спереди", 0., 0.),
                             ("Сверху", 0., -std::f32::consts::FRAC_PI_2),
                             ("Слева", std::f32::consts::FRAC_PI_2, 0.),
+                            ("Справа", std::f32::consts::PI * 1.5, 0.),
+                            ("Сзади", std::f32::consts::PI, 0.),
+                            ("Снизу", 0., std::f32::consts::FRAC_PI_2),
                             ("Изометрия", 0.7, -0.55),
                         ] {
                             if ui.button(label).clicked() {
@@ -1635,6 +1856,19 @@ impl App {
             self.moving.map(|(id, v)| (id, snap(id, v))),
             self.renderer.as_ref(),
         );
+        let cursor = response.hover_pos().and_then(|mouse| {
+            hit.and_then(|f| scene.part(f.id).ok().map(|p| scene::add(f.point, p.pos)))
+                .or_else(|| self.camera.bed_point(rect, mouse))
+        });
+        if let Some([x, y, z]) = cursor {
+            painter.text(
+                rect.left_bottom() + egui::vec2(12., -26.),
+                Align2::LEFT_BOTTOM,
+                format!("Курсор: X {x:.1}   Y {y:.1}   Z {z:.1} мм"),
+                FontId::proportional(12.),
+                palette.muted,
+            );
+        }
         if let Some((_, handles)) = handles {
             for handle in handles {
                 let color = [
@@ -1664,6 +1898,21 @@ impl App {
             }
         }
         if self.hole_mode && preview.is_none() {
+            let depth = (!self.hole_input.through).then_some(self.hole_input.depth);
+            if let Some(face) = hit {
+                if let Ok(part) = self.project.part(face.id) {
+                    scene::hole_guide(
+                        &painter,
+                        &self.camera,
+                        rect,
+                        part,
+                        face,
+                        self.hole_input.diameter,
+                        depth,
+                        palette.accent.gamma_multiply(0.55),
+                    );
+                }
+            }
             if let Some(face) = self.project.face {
                 if let Ok(part) = self.project.part(face.id) {
                     scene::hole_guide(
@@ -1673,6 +1922,7 @@ impl App {
                         part,
                         face,
                         self.hole_input.diameter,
+                        depth,
                         palette.accent,
                     );
                 }
@@ -1728,6 +1978,14 @@ impl App {
                 } else if !self.hole_mode && !modifiers.command && !modifiers.shift {
                     self.run(command("select_part", json!({"ids":[]})));
                 }
+            }
+        }
+        if enabled && self.review.is_none() && !self.hole_mode && !self.measure_mode {
+            if let Some(id) = self
+                .first()
+                .filter(|id| self.project.part(*id).is_ok_and(|p| p.visible && !p.locked))
+            {
+                self.quick_bar(ui, rect, id, palette);
             }
         }
         if empty {

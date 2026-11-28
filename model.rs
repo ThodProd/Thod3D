@@ -5,12 +5,70 @@ use std::{io::Write, path::PathBuf, sync::Arc};
 pub type V3 = [f32; 3];
 pub type Tri = [V3; 3];
 
+/// Линейное преобразование 3×3 (поворот, отражение, масштаб); применяется к сетке после сборки.
+pub type M3 = [[f32; 3]; 3];
+pub const IDENTITY: M3 = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+pub fn identity_xf() -> M3 {
+    IDENTITY
+}
+pub fn mat_vec(m: &M3, v: V3) -> V3 {
+    std::array::from_fn(|i| m[i][0] * v[0] + m[i][1] * v[1] + m[i][2] * v[2])
+}
+pub fn mat_mul(a: &M3, b: &M3) -> M3 {
+    std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|k| a[i][k] * b[k][j]).sum()))
+}
+pub fn mat_det(m: &M3) -> f32 {
+    m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+}
+pub fn mat_inverse(m: &M3) -> Option<M3> {
+    let det = mat_det(m);
+    if !det.is_finite() || det.abs() < 1e-12 {
+        return None;
+    }
+    let c = [
+        [
+            m[1][1] * m[2][2] - m[1][2] * m[2][1],
+            m[1][2] * m[2][0] - m[1][0] * m[2][2],
+            m[1][0] * m[2][1] - m[1][1] * m[2][0],
+        ],
+        [
+            m[0][2] * m[2][1] - m[0][1] * m[2][2],
+            m[0][0] * m[2][2] - m[0][2] * m[2][0],
+            m[0][1] * m[2][0] - m[0][0] * m[2][1],
+        ],
+        [
+            m[0][1] * m[1][2] - m[0][2] * m[1][1],
+            m[0][2] * m[1][0] - m[0][0] * m[1][2],
+            m[0][0] * m[1][1] - m[0][1] * m[1][0],
+        ],
+    ];
+    Some(std::array::from_fn(|i| {
+        std::array::from_fn(|j| c[j][i] / det)
+    }))
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Mesh {
     pub tris: Vec<Tri>,
 }
 
 impl Mesh {
+    fn transform(&mut self, matrix: &M3) {
+        if *matrix == IDENTITY {
+            return;
+        }
+        let flip = mat_det(matrix) < 0.;
+        for triangle in &mut self.tris {
+            for point in triangle.iter_mut() {
+                *point = mat_vec(matrix, *point);
+            }
+            if flip {
+                triangle.swap(1, 2);
+            }
+        }
+    }
     pub fn ensure_finite(&self) -> anyhow::Result<()> {
         anyhow::ensure!(!self.tris.is_empty(), "Сетка пуста");
         anyhow::ensure!(
@@ -152,15 +210,6 @@ impl Mesh {
             tris: vs.chunks(3).map(|c| [c[0], c[1], c[2]]).collect(),
         })
     }
-    pub fn mirror(&mut self, axis: usize) {
-        let (lo, hi) = self.bounds();
-        for t in &mut self.tris {
-            for v in t.iter_mut() {
-                v[axis] = lo[axis] + hi[axis] - v[axis];
-            }
-            t.swap(1, 2); // сохранить направление нормалей
-        }
-    }
     pub fn scale(&mut self, f: V3) {
         for t in &mut self.tris {
             for v in t.iter_mut() {
@@ -239,6 +288,24 @@ pub enum Kind {
     Sphere {
         radius: f32,
     },
+    /// Конус или усечённый конус: r1 — нижний радиус, r2 — верхний.
+    Cone {
+        r1: f32,
+        r2: f32,
+        h: f32,
+    },
+    /// Труба: внешний и внутренний радиус, высота.
+    Tube {
+        r_out: f32,
+        r_in: f32,
+        h: f32,
+    },
+    /// Клин (пандус): прямоугольный треугольник в плоскости XZ, выдавлен по Y.
+    Wedge {
+        w: f32,
+        d: f32,
+        h: f32,
+    },
     Extrusion {
         points: Vec<[f64; 2]>,
         height: f32,
@@ -265,6 +332,9 @@ pub struct Part {
     pub base: Option<Arc<Mesh>>,
     #[serde(default)]
     pub holes: Vec<crate::geometry::Hole>,
+    /// Поворот / отражение / масштаб поверх параметров детали. Параметры и отверстия сохраняются.
+    #[serde(default = "identity_xf")]
+    pub xf: M3,
 }
 
 impl Part {
@@ -336,12 +406,59 @@ impl Part {
             Kind::Extrusion { ref points, height } => {
                 m = crate::geometry::extrusion(points, height)?
             }
+            Kind::Cone { r1, r2, h } => {
+                let big = f64::from(r1.max(r2));
+                m = crate::geometry::mesh(
+                    &manifold_csg::Manifold::cylinder(
+                        f64::from(h),
+                        f64::from(r1),
+                        f64::from(r2),
+                        64,
+                        false,
+                    )
+                    .translate(big, big, 0.),
+                )?
+            }
+            Kind::Tube { r_out, r_in, h } => {
+                let (o, i, h) = (f64::from(r_out), f64::from(r_in), f64::from(h));
+                let outer =
+                    manifold_csg::Manifold::cylinder(h, o, o, 64, false).translate(o, o, 0.);
+                let inner = manifold_csg::Manifold::cylinder(h + 0.2, i, i, 64, false)
+                    .translate(o, o, -0.1);
+                m = crate::geometry::mesh(&outer.difference(&inner))?
+            }
+            Kind::Wedge { w, d, h } => {
+                let profile = crate::geometry::extrusion(
+                    &[[0., 0.], [f64::from(w), 0.], [0., f64::from(h)]],
+                    d,
+                )?;
+                let swap = |v: V3| [v[0], v[2], v[1]];
+                m = Mesh {
+                    tris: profile
+                        .tris
+                        .iter()
+                        .map(|t| [swap(t[0]), swap(t[2]), swap(t[1])])
+                        .collect(),
+                };
+            }
             Kind::Imported => {
                 m = self.base.as_ref().unwrap_or(&self.mesh).as_ref().clone();
             }
         }
+        let mut frame = IDENTITY;
         for hole in &self.holes {
+            if frame != hole.frame {
+                let inverse = mat_inverse(&frame)
+                    .ok_or_else(|| anyhow::anyhow!("Некорректное преобразование отверстия"))?;
+                m.transform(&mat_mul(&hole.frame, &inverse));
+                frame = hole.frame;
+            }
             m = crate::geometry::drill(&m, hole)?;
+        }
+        if frame != self.xf {
+            let inverse = mat_inverse(&frame)
+                .ok_or_else(|| anyhow::anyhow!("Некорректное преобразование отверстия"))?;
+            m.transform(&mat_mul(&self.xf, &inverse));
         }
         self.mesh = m.into();
         Ok(())

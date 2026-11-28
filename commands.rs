@@ -50,6 +50,7 @@ impl Project {
             base: None,
             source: None,
             holes: Vec::new(),
+            xf: IDENTITY,
         });
         self.next_id
     }
@@ -259,6 +260,10 @@ args!(Parent {id:u32,parent:Option<u32>});
 args!(Extrude {points:Vec<[f64;2]>,height:f32});
 args!(Drill {id:u32,diameter:f32,depth:Option<f32>,point:Option<V3>,inward:Option<V3>});
 args!(HoleEdit {id:u32,index:usize,diameter:f32,depth:Option<f32>,point:Option<V3>});
+args!(Resize {id:u32,w:Option<f32>,d:Option<f32>,h:Option<f32>,proportional:Option<bool>});
+args!(ConeArgs {r1:f32,r2:f32,h:f32,name:Option<String>});
+args!(TubeArgs {r_out:f32,r_in:f32,h:f32,name:Option<String>});
+args!(Pocket {id:u32,width:f32,height:f32,depth:Option<f32>,point:Option<V3>,inward:Option<V3>});
 args!(Plane {
     id: u32,
     normal: V3,
@@ -326,6 +331,23 @@ pub fn registry() -> Vec<Command> {
             p.get(id)?.pos[2] = a.r;
             Ok(format!("Создана сфера #{id}"))
         }, |_|json!({"r":10})),
+        cmd!("create_cone","Создать конус или усечённый конус: r1 — нижний радиус, r2 — верхний, h — высота в мм",Edit,ConeArgs,p,a,{
+            ensure!(a.r1.is_finite() && a.r2.is_finite() && a.r1>=0. && a.r2>=0.,"Радиусы не могут быть отрицательными");
+            positive(&[a.h,a.r1.max(a.r2)])?;
+            let id=p.create(a.name.as_deref().unwrap_or("Конус"),Kind::Cone{r1:a.r1,r2:a.r2,h:a.h},[0.;3])?;
+            Ok(format!("Создан конус #{id}"))
+        }, |_|json!({"r1":15,"r2":0,"h":30})),
+        cmd!("create_tube","Создать трубу: r_out — внешний радиус, r_in — внутренний, h — высота в мм",Edit,TubeArgs,p,a,{
+            positive(&[a.r_out,a.r_in,a.h])?;
+            ensure!(a.r_in<a.r_out,"Внутренний радиус должен быть меньше внешнего");
+            let id=p.create(a.name.as_deref().unwrap_or("Труба"),Kind::Tube{r_out:a.r_out,r_in:a.r_in,h:a.h},[0.;3])?;
+            Ok(format!("Создана труба #{id}"))
+        }, |_|json!({"r_out":15,"r_in":12,"h":40})),
+        cmd!("create_wedge","Создать клин (пандус): w — длина по X, d — ширина по Y, h — высота в мм",Edit,Dimensions,p,a,{
+            positive(&[a.w,a.d,a.h])?;
+            let id=p.create(a.name.as_deref().unwrap_or("Клин"),Kind::Wedge{w:a.w,d:a.d,h:a.h},[0.;3])?;
+            Ok(format!("Создан клин #{id}"))
+        }, |_|json!({"w":40,"d":30,"h":15})),
         cmd!("make_enclosure","Создать корпус и отдельную крышку с посадочным бортиком, размеры и зазор в мм",Edit,Enclosure,p,a,{
             let (w,d,h,wall)=(a.w,a.d,a.h,a.wall);
             positive(&[w,d,h,wall])?;
@@ -403,29 +425,48 @@ pub fn registry() -> Vec<Command> {
             p.select(ids)?;
             Ok(format!("Массив: {} деталей, шаг {} мм",a.count,a.step))
         }, |id|json!({"id":id,"count":3,"step":20,"axis":0})),
-        cmd!("mirror_part","Отразить сетку по оси: 0=X 1=Y 2=Z",Edit,Axis,p,a,{
-            let part=p.edit(a.id)?;
-            let mut mesh=part.mesh.as_ref().clone();
-            mesh.mirror(axis(a.axis)?);
-            bake(part,mesh); p.face=None;
+        cmd!("mirror_part","Отразить деталь по оси: 0=X (лево-право), 1=Y (вперёд-назад), 2=Z (верх-низ). Параметры и отверстия сохраняются",Edit,Axis,p,a,{
+            let k=axis(a.axis)?;
+            let mut m=IDENTITY; m[k][k]=-1.;
+            transform(p.edit(a.id)?,m)?; p.face=None;
             Ok("Деталь отражена".into())
         }, |id|json!({"id":id,"axis":0})),
-        cmd!("scale_part","Масштабировать относительно начала детали",Edit,Factor,p,a,{
+        cmd!("scale_part","Масштабировать деталь на factor вокруг её центра",Edit,Factor,p,a,{
             positive(&[a.factor])?;
-            let part=p.edit(a.id)?;
-            let mut mesh=part.mesh.as_ref().clone();
-            mesh.scale([a.factor;3]);
-            bake(part,mesh); p.face=None;
+            let mut m=IDENTITY; for i in 0..3 { m[i][i]=a.factor; }
+            transform(p.edit(a.id)?,m)?; p.face=None;
             Ok(format!("Масштаб ×{}",a.factor))
         }, |id|json!({"id":id,"factor":1.5})),
-        cmd!("rotate_part","Повернуть сетку на degrees вокруг оси: 0=X 1=Y 2=Z",Edit,Rotate,p,a,{
+        cmd!("resize_part","Задать размеры детали в мм: w — по X, d — по Y, h — по Z. proportional=true сохраняет пропорции",Edit,Resize,p,a,{
+            let part=p.edit(a.id)?;
+            let size=part.mesh.size();
+            let want=[a.w,a.d,a.h];
+            for v in want.iter().flatten() { positive(&[*v])?; }
+            let mut f=[1.;3];
+            for k in 0..3 {
+                if let Some(t)=want[k] {
+                    ensure!(size[k]>1e-6,"Размер детали по этой оси равен нулю");
+                    f[k]=t/size[k];
+                }
+            }
+            if a.proportional.unwrap_or(false) {
+                let k=want.iter().position(|o|o.is_some()).context("Укажите хотя бы один размер")?;
+                f=[f[k];3];
+            }
+            let mut m=IDENTITY; for i in 0..3 { m[i][i]=f[i]; }
+            transform(part,m)?; p.face=None;
+            let s=p.part(a.id)?.mesh.size();
+            Ok(format!("Размер #{}: {:.2} × {:.2} × {:.2} мм",a.id,s[0],s[1],s[2]))
+        }, |id|json!({"id":id,"w":50,"proportional":true})),
+        cmd!("rotate_part","Повернуть деталь вокруг её центра на degrees: 0=X 1=Y 2=Z. Параметры и отверстия сохраняются",Edit,Rotate,p,a,{
             let k=axis(a.axis)?;
+            ensure!(a.degrees.is_finite(),"Некорректный угол");
             let (i,j)=((k+1)%3,(k+2)%3);
             let (s,c)=a.degrees.to_radians().sin_cos();
-            let part=p.edit(a.id)?;
-            let mut mesh=part.mesh.as_ref().clone();
-            for v in mesh.tris.iter_mut().flatten() { let (x,y)=(v[i],v[j]); v[i]=x*c-y*s;v[j]=x*s+y*c; }
-            bake(part,mesh); p.face=None;
+            let snap=|x:f32| if x.abs()<1e-6 {0.} else {x};
+            let (s,c)=(snap(s),snap(c));
+            let mut m=IDENTITY; m[i][i]=c; m[i][j]=-s; m[j][i]=s; m[j][j]=c;
+            transform(p.edit(a.id)?,m)?; p.face=None;
             Ok(format!("Поворот на {}°",a.degrees))
         }, |id|json!({"id":id,"axis":2,"degrees":90})),
         cmd!("drop_to_bed","Уложить деталь на Z=0",Edit,Id,p,a,{
@@ -503,13 +544,29 @@ pub fn registry() -> Vec<Command> {
                 }
                 _=>bail!("Укажите одновременно point и inward"),
             };
-            let hole=geometry::Hole{point,inward,diameter:a.diameter,depth:a.depth};
+            let hole=geometry::Hole{point,inward,diameter:a.diameter,depth:a.depth,frame:part.xf};
             if matches!(part.kind,Kind::Imported) && part.base.is_none() {part.base=Some(part.mesh.clone());}
             let result=geometry::drill(&part.mesh,&hole)?;
-            part.mesh=result.into();part.holes.push(hole);
+            part.holes.push(hole);
+            part.mesh=result.into();
             p.face=None;
             Ok(format!("Деталь #{}: отверстие Ø{} мм, {}",a.id,a.diameter,a.depth.map_or_else(||"сквозное".into(),|d|format!("глубина {d} мм"))))
         }, |id|json!({"id":id,"diameter":5,"depth":null})),
+        cmd!("cut_pocket","Вырезать прямоугольник width×height мм в выбранной точке грани. Для сквозного depth=null, иначе глубина мм. Деталь после этого становится обычной сеткой",Edit,Pocket,p,a,{
+            let face=p.face.filter(|face|face.id==a.id);
+            let part=p.edit(a.id)?;
+            let (point,inward)=match (a.point,a.inward) {
+                (Some(point),Some(dir))=>(point,dir),
+                (None,None)=>{
+                    let face=face.context("Выберите точку грани на сцене или укажите point и inward")?;
+                    (face.point,normal(part.mesh.tris.get(face.triangle).context("Грань уже изменилась")?).map(|x|-x))
+                }
+                _=>bail!("Укажите одновременно point и inward"),
+            };
+            let result=geometry::pocket(&part.mesh,point,inward,a.width,a.height,a.depth)?;
+            bake(part,result); p.face=None;
+            Ok(format!("Деталь #{}: прямоугольный вырез {}×{} мм, {}",a.id,a.width,a.height,a.depth.map_or_else(||"сквозной".into(),|d|format!("глубина {d} мм"))))
+        }, |id|json!({"id":id,"width":20,"height":10,"depth":null})),
         cmd!("edit_hole","Изменить параметры сохранённого отверстия. index начинается с 0",Edit,HoleEdit,p,a,{
             let part=p.edit(a.id)?;
             let hole=part.holes.get_mut(a.index).context("Отверстие не найдено")?;
@@ -628,6 +685,30 @@ fn bake(part: &mut Part, mesh: Mesh) {
     part.mesh = mesh.into();
     part.base = None;
     part.holes.clear();
+    part.xf = IDENTITY;
+}
+/// Применить поворот/отражение/масштаб `m` (в мировых осях) вокруг центра детали,
+/// сохранив параметры и отверстия. Центр по X/Y и нижняя точка по Z остаются на месте.
+fn transform(part: &mut Part, m: M3) -> Result<()> {
+    let anchor = |p: &Part| {
+        let (lo, hi) = p.mesh.bounds();
+        [
+            (lo[0] + hi[0]) * 0.5 + p.pos[0],
+            (lo[1] + hi[1]) * 0.5 + p.pos[1],
+            lo[2] + p.pos[2],
+        ]
+    };
+    let before = anchor(part);
+    if matches!(part.kind, Kind::Imported) && part.base.is_none() {
+        part.base = Some(part.mesh.clone());
+    }
+    part.xf = mat_mul(&m, &part.xf);
+    part.rebuild()?;
+    let after = anchor(part);
+    for i in 0..3 {
+        part.pos[i] += before[i] - after[i];
+    }
+    Ok(())
 }
 fn boolean(p: &mut Project, id: u32, tool: u32, union: bool) -> Result<String> {
     ensure!(id != tool, "Выберите две разные детали");

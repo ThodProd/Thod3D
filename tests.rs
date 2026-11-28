@@ -7,6 +7,68 @@ fn run(p: &mut Project, name: &str, args: Value) -> Result<String> {
 }
 
 #[test]
+fn new_primitives_and_rectangular_cut_are_closed() -> Result<()> {
+    let mut p = Project::default();
+    for (name, args, size) in [
+        (
+            "create_cone",
+            json!({"r1":10,"r2":3,"h":12}),
+            [20., 20., 12.],
+        ),
+        (
+            "create_tube",
+            json!({"r_out":10,"r_in":4,"h":12}),
+            [20., 20., 12.],
+        ),
+        (
+            "create_wedge",
+            json!({"w":20,"d":15,"h":10}),
+            [20., 15., 10.],
+        ),
+    ] {
+        run(&mut p, name, args)?;
+        let mesh = &p.parts.last().unwrap().mesh;
+        assert_eq!(mesh.size(), size);
+        assert_eq!(mesh.topology(), (0, 0, 0, 0));
+    }
+    run(&mut p, "create_box", json!({"w":30,"d":20,"h":10}))?;
+    run(
+        &mut p,
+        "cut_pocket",
+        json!({"id":4,"point":[15,10,10],"inward":[0,0,-1],"width":8,"height":4,"depth":3}),
+    )?;
+    let mesh = &p.part(4)?.mesh;
+    assert_eq!(mesh.topology(), (0, 0, 0, 0));
+    assert!((geometry::solid(mesh)?.volume() - (6000. - 8. * 4. * 3.)).abs() < 0.01);
+    Ok(())
+}
+
+#[test]
+fn hole_drilled_after_resize_keeps_size_when_rebuilt() -> Result<()> {
+    let mut p = Project::default();
+    run(&mut p, "create_box", json!({"w":20,"d":20,"h":10}))?;
+    run(
+        &mut p,
+        "resize_part",
+        json!({"id":1,"w":40,"proportional":false}),
+    )?;
+    assert_eq!(p.part(1)?.mesh.size(), [40., 20., 10.]);
+    run(
+        &mut p,
+        "drill",
+        json!({"id":1,"point":[20,10,10],"inward":[0,0,-1],"diameter":5}),
+    )?;
+    let before = geometry::solid(&p.part(1)?.mesh)?.volume();
+    assert!((8000. - before - std::f64::consts::PI * 2.5 * 2.5 * 10.).abs() < 0.5);
+    run(&mut p, "edit_hole", json!({"id":1,"index":0,"diameter":5}))?;
+    assert!((geometry::solid(&p.part(1)?.mesh)?.volume() - before).abs() < 0.01);
+    run(&mut p, "rotate_part", json!({"id":1,"axis":2,"degrees":90}))?;
+    assert_eq!(p.part(1)?.mesh.size(), [20., 40., 10.]);
+    assert!((geometry::solid(&p.part(1)?.mesh)?.volume() - before).abs() < 0.01);
+    Ok(())
+}
+
+#[test]
 fn floor_target_and_axis_moves_keep_the_model_above_grid() -> Result<()> {
     let mut p = Project::default();
     run(&mut p, "create_box", json!({"w":20,"d":10,"h":8}))?;
