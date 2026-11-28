@@ -14,6 +14,19 @@ pub fn identity_xf() -> M3 {
 pub fn mat_vec(m: &M3, v: V3) -> V3 {
     std::array::from_fn(|i| m[i][0] * v[0] + m[i][1] * v[1] + m[i][2] * v[2])
 }
+
+pub fn axis_rotation(axis: usize, degrees: f32) -> M3 {
+    let (i, j) = ((axis + 1) % 3, (axis + 2) % 3);
+    let (s, c) = degrees.to_radians().sin_cos();
+    let snap = |value: f32| if value.abs() < 1e-6 { 0. } else { value };
+    let (s, c) = (snap(s), snap(c));
+    let mut rotation = IDENTITY;
+    rotation[i][i] = c;
+    rotation[i][j] = -s;
+    rotation[j][i] = s;
+    rotation[j][j] = c;
+    rotation
+}
 pub fn mat_mul(a: &M3, b: &M3) -> M3 {
     std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|k| a[i][k] * b[k][j]).sum()))
 }
@@ -341,6 +354,10 @@ pub struct Part {
     pub holes: Vec<crate::geometry::Hole>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edge_finishes: Vec<crate::geometry::EdgeFinish>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub support_for: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credit: Option<crate::marketplace::Credit>,
     /// Поворот / отражение / масштаб поверх параметров детали. Параметры и отверстия сохраняются.
     #[serde(default = "identity_xf")]
     pub xf: M3,

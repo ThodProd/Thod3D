@@ -3215,11 +3215,12 @@ dependencies = [
 
 [[package]]
 name = "thod3d"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "bytemuck",
  "eframe",
+ "image",
  "manifold-csg",
  "rfd",
  "roxmltree",

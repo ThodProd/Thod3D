@@ -14,8 +14,8 @@ pub struct LiveEdit {
     requested: Vec<Call>,
     generation: u64,
     due: Instant,
-    task: Option<(u64, Receiver<Result<Preview, String>>)>,
-    result: Option<(u64, Preview)>,
+    task: Option<(u64, Receiver<Result<Option<Preview>, String>>)>,
+    result: Option<(u64, Option<Preview>)>,
     pub error: Option<String>,
 }
 
@@ -48,11 +48,18 @@ impl LiveEdit {
             .then_some(self.result.as_ref())
             .flatten()
             .filter(|(generation, _)| *generation == self.generation)
-            .map(|(_, result)| &result.project)
+            .and_then(|(_, result)| result.as_ref())
+            .map(|preview| &preview.project)
     }
 
     pub fn ready(&self) -> bool {
         self.project().is_some()
+    }
+
+    pub fn missed(&self) -> bool {
+        self.result
+            .as_ref()
+            .is_some_and(|(generation, result)| *generation == self.generation && result.is_none())
     }
 
     pub fn calculating(&self) -> bool {
@@ -109,11 +116,11 @@ impl LiveEdit {
         {
             let (_, result) = self.result.take()?;
             self.invalidate();
-            return Some(result);
+            return result;
         }
         if self.calculating() && self.task.is_none() && (self.commit || Instant::now() >= self.due)
         {
-            let job = Job::Preview {
+            let job = Job::LivePreview {
                 project: project.clone(),
                 calls: self.requested.clone(),
             };
@@ -132,11 +139,11 @@ impl LiveEdit {
     }
 }
 
-fn calculate(job: Job) -> Result<Preview, String> {
+fn calculate(job: Job) -> Result<Option<Preview>, String> {
     let mut process = Process::start(job).map_err(|err| format!("{err:#}"))?;
     loop {
         match process.poll().map_err(|err| format!("{err:#}"))? {
-            Some(Ok(Output::Preview(preview))) => return Ok(preview),
+            Some(Ok(Output::LivePreview(preview))) => return Ok(preview),
             Some(Ok(_)) => return Err("Рабочий процесс вернул неожиданный ответ".into()),
             Some(Err(err)) => return Err(err),
             None => std::thread::sleep(Duration::from_millis(20)),

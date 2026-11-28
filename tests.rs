@@ -65,6 +65,157 @@ fn oval_recess_respects_thinnest_material_under_profile() -> Result<()> {
 }
 
 #[test]
+fn live_cut_in_empty_space_is_ignored_and_recovers_after_moving_back() -> Result<()> {
+    let mut project = Project::default();
+    run(&mut project, "create_box", json!({"w":20,"d":20,"h":5}))?;
+    let temp = tempfile::tempdir()?;
+    let progress = temp.path().join("progress.txt");
+    let call = |point, limit| {
+        command(
+            "cut_profile",
+            json!({
+                "id":1,"point":point,"inward":[0,0,-1],"limit":limit,
+                "cut":{"profile":{"shape":"ellipse","width":8,"height":4}}
+            }),
+        )
+    };
+    for limit in [Value::Null, json!({"remaining_percent":10})] {
+        let miss = call([125, 10, 5], limit.clone());
+        assert!(
+            worker::live_preview(project.clone(), std::slice::from_ref(&miss), &progress)?
+                .is_none()
+        );
+        let err = worker::preview(project.clone(), &[miss], &progress)
+            .err()
+            .unwrap();
+        assert!(err.is::<geometry::MissedCut>());
+        let hit = call([10, 10, 5], limit);
+        let result = worker::live_preview(project.clone(), &[hit], &progress)?.unwrap();
+        assert!(result.edited);
+        assert_eq!(result.project.part(1)?.holes.len(), 1);
+    }
+    let invalid = call([10, 10, 5], json!({"remaining_mm":6}));
+    assert!(worker::live_preview(project.clone(), &[invalid], &progress).is_err());
+    assert!(project.part(1)?.holes.is_empty());
+    Ok(())
+}
+
+#[test]
+fn rotating_a_blind_cut_keeps_the_requested_residual_wall() -> Result<()> {
+    let mut project = Project::default();
+    run(&mut project, "create_box", json!({"w":30,"d":30,"h":10}))?;
+    let inward = model::mat_vec(&model::axis_rotation(0, 30.), [0., 0., -1.]);
+    run(
+        &mut project,
+        "cut_profile",
+        json!({
+            "id":1,"point":[15,15,10],"inward":inward,"surface_inward":[0,0,-1],
+            "limit":{"remaining_mm":2},
+            "cut":{"profile":{"shape":"ellipse","width":8,"height":4}}
+        }),
+    )?;
+    let part = project.part(1)?;
+    let depth = part.holes[0].depth.unwrap();
+    assert!(
+        (depth - (10. / inward[2].abs() - 2. - 2. * (30_f32.to_radians().tan()))).abs() < 0.002
+    );
+    let idx = intersection::RayIndex::new(part.mesh.clone());
+    let mut floor = f32::INFINITY;
+    idx.hit_after([15., 15., 10.], inward, 0.0001, &mut floor);
+    assert!((floor - depth).abs() < 0.001);
+    assert_eq!(part.mesh.topology().0, 0);
+    Ok(())
+}
+
+#[test]
+fn generated_print_supports_are_closed_and_respect_contact_gaps() -> Result<()> {
+    let mut project = Project::default();
+    run(
+        &mut project,
+        "create_box",
+        json!({"w":14,"d":14,"h":7,"name":"Верх"}),
+    )?;
+    run(
+        &mut project,
+        "set_position",
+        json!({"id":1,"x":0,"y":0,"z":12}),
+    )?;
+    let options = |from_model| json!({"ids":[1],"overhang":50,"spacing":4,"radius":0.8,"gap":0.25,"from_model":from_model});
+    let original = project.part(1)?.mesh.clone();
+    run(&mut project, "generate_supports", options(false))?;
+    let part = project.part(2)?;
+    assert_eq!(part.support_for, vec![1]);
+    assert_eq!(part.mesh.topology(), (0, 0, 0, 0));
+    assert_eq!(part.mesh.bounds().0[2], 0.);
+    assert!((part.mesh.bounds().1[2] - 11.75).abs() < 0.001);
+    assert!(std::sync::Arc::ptr_eq(&original, &project.part(1)?.mesh));
+    run(&mut project, "generate_supports", options(false))?;
+    assert_eq!(project.parts.len(), 2);
+    let mut stack = Project::default();
+    run(&mut stack, "create_box", json!({"w":14,"d":14,"h":7}))?;
+    run(
+        &mut stack,
+        "set_position",
+        json!({"id":1,"x":0,"y":0,"z":12}),
+    )?;
+    run(&mut stack, "create_box", json!({"w":14,"d":14,"h":4}))?;
+    assert!(run(&mut stack, "generate_supports", options(false)).is_err());
+    run(&mut stack, "generate_supports", options(true))?;
+    assert!((stack.part(3)?.mesh.bounds().0[2] - 4.25).abs() < 0.001);
+    assert_eq!(stack.part(3)?.mesh.topology(), (0, 0, 0, 0));
+    Ok(())
+}
+
+#[test]
+fn support_sampling_reaches_small_overhangs_between_grid_points() -> Result<()> {
+    let mut project = Project::default();
+    let mut mesh = Mesh::default();
+    mesh.add_box([0., 0., 9.], [1.2, 1.2, 10.], false, false);
+    mesh.add_box([20., 0., 9.], [21.2, 1.2, 10.], false, false);
+    let part = project.add("Два свеса", Kind::Imported, [0.; 3]);
+    project.get(part)?.mesh = mesh.into();
+    run(
+        &mut project,
+        "generate_supports",
+        json!({
+            "ids":[part],"overhang":50,"spacing":8,"radius":0.25,"gap":0.2,"from_model":false
+        }),
+    )?;
+    let support = project.part(2)?;
+    assert_eq!(geometry::shells(&support.mesh).len(), 2);
+    assert_eq!(support.mesh.topology(), (0, 0, 0, 0));
+    Ok(())
+}
+
+#[test]
+fn scene_picker_respects_visibility_and_updates_after_replacing_a_mesh() -> Result<()> {
+    let mut project = Project::default();
+    run(&mut project, "create_box", json!({"w":20,"d":20,"h":5}))?;
+    run(&mut project, "create_box", json!({"w":10,"d":10,"h":5}))?;
+    run(
+        &mut project,
+        "set_position",
+        json!({"id":2,"x":5,"y":5,"z":9}),
+    )?;
+    let camera = Camera {
+        center: [10., 10., 0.],
+        yaw: 0.,
+        pitch: -std::f32::consts::FRAC_PI_2,
+        distance: 60.,
+        ortho: true,
+    };
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(700., 500.));
+    let mut picker = scene::Picker::default();
+    let mut pick = |project: &Project| picker.pick(&camera, rect, rect.center(), project).unwrap();
+    assert_eq!(pick(&project).id, 2);
+    run(&mut project, "set_visible", json!({"id":2,"visible":false}))?;
+    assert_eq!(pick(&project).id, 1);
+    run(&mut project, "resize_part", json!({"id":1,"h":7}))?;
+    assert!((pick(&project).point[2] - 7.).abs() < 0.001);
+    Ok(())
+}
+
+#[test]
 fn group_visibility_preserves_individual_visibility() -> Result<()> {
     let mut project = Project::default();
     run(&mut project, "create_box", json!({"w":10,"d":10,"h":10}))?;
@@ -440,6 +591,7 @@ fn face_hole_preview_atomic_undo_redo() -> Result<()> {
     editor.review = Some(Review {
         preview,
         plan: None,
+        show_before: false,
     });
     editor.accept();
     assert_eq!(editor.history.len(), 1);

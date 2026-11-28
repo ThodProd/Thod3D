@@ -92,15 +92,32 @@ impl RayIndex {
     }
 
     pub fn hit_after(&self, origin: V3, ray: V3, minimum: f32, nearest: &mut f32) {
-        self.search(&self.root, origin, ray, minimum, nearest);
+        self.hit_triangle(origin, ray, minimum, nearest);
     }
 
-    fn search(&self, node: &Node, origin: V3, ray: V3, minimum: f32, nearest: &mut f32) {
+    pub fn hit_triangle(
+        &self,
+        origin: V3,
+        ray: V3,
+        minimum: f32,
+        nearest: &mut f32,
+    ) -> Option<usize> {
+        self.search(&self.root, origin, ray, minimum, nearest)
+    }
+
+    fn search(
+        &self,
+        node: &Node,
+        origin: V3,
+        ray: V3,
+        minimum: f32,
+        nearest: &mut f32,
+    ) -> Option<usize> {
         let (mut start, mut end) = (minimum, *nearest);
         for i in 0..3 {
             if ray[i].abs() < 1e-9 {
                 if origin[i] < node.bounds.lo[i] || origin[i] > node.bounds.hi[i] {
-                    return;
+                    return None;
                 }
             } else {
                 let a = (node.bounds.lo[i] - origin[i]) / ray[i];
@@ -108,23 +125,30 @@ impl RayIndex {
                 start = start.max(a.min(b));
                 end = end.min(a.max(b));
                 if start > end {
-                    return;
+                    return None;
                 }
             }
         }
+        let mut hit = None;
         if let Some(children) = &node.children {
             for child in children.iter() {
-                self.search(child, origin, ray, minimum, nearest);
+                hit = self.search(child, origin, ray, minimum, nearest).or(hit);
             }
         } else {
             for &i in &self.ids[node.range.clone()] {
                 if let Some(depth) =
                     crate::scene::triangle_depth_after(origin, ray, self.mesh.tris[i], minimum)
                 {
-                    *nearest = nearest.min(depth);
+                    if depth < *nearest
+                        || (depth == *nearest && hit.is_some_and(|previous| i < previous))
+                    {
+                        *nearest = depth;
+                        hit = Some(i);
+                    }
                 }
             }
         }
+        hit
     }
 }
 

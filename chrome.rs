@@ -15,6 +15,33 @@ pub enum Icon {
     Properties,
     Sparkles,
     Fullscreen,
+    Create,
+    Edit,
+    Profile,
+    Plane,
+    Box,
+    Cylinder,
+    Sphere,
+    Torus,
+    Prism,
+    Cone,
+    Tube,
+    Wedge,
+    Enclosure,
+    Rotate,
+    Scale,
+    Mirror,
+    Repeat,
+    Split,
+    Union,
+    Subtract,
+    Intersection,
+    Chamfer,
+    Fillet,
+    Repair,
+    Align,
+    Supports,
+    Catalog,
 }
 
 pub fn icon_button(
@@ -69,6 +96,48 @@ pub fn tool_button(
         [ui.available_width(), 28.],
         egui::Button::new("").selected(selected).rounding(6.),
     );
+    paint_tool_label(ui, &response, icon, title, selected, theme);
+    response.on_hover_text(title)
+}
+
+pub fn tool_menu<R>(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    title: &str,
+    theme: Theme,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) {
+    let width = ui.available_width();
+    let menu = egui::menu::menu_custom_button(
+        ui,
+        egui::Button::new("")
+            .min_size(egui::vec2(width, 28.))
+            .rounding(6.),
+        |ui| {
+            ui.set_min_width(235.);
+            add_contents(ui)
+        },
+    );
+    paint_tool_label(ui, &menu.response, icon, title, menu.inner.is_some(), theme);
+    let p = menu.response.rect.right_center() - egui::vec2(10., 0.);
+    ui.painter().add(Shape::line(
+        vec![
+            p + egui::vec2(-3., -2.),
+            p + egui::vec2(0., 1.),
+            p + egui::vec2(3., -2.),
+        ],
+        Stroke::new(1.2_f32, theme.muted),
+    ));
+}
+
+fn paint_tool_label(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    icon: Icon,
+    title: &str,
+    selected: bool,
+    theme: Theme,
+) {
     response
         .widget_info(|| WidgetInfo::selected(WidgetType::Button, ui.is_enabled(), selected, title));
     let color = if !ui.is_enabled() {
@@ -92,7 +161,6 @@ pub fn tool_button(
         egui::FontId::proportional(13.),
         color,
     );
-    response.on_hover_text(title)
 }
 
 pub fn visibility_button(ui: &mut egui::Ui, visible: bool) -> egui::Response {
@@ -153,6 +221,226 @@ fn paint_icon(painter: &egui::Painter, center: Pos2, icon: Icon, color: Color32)
         painter.rect_stroke(Rect::from_min_max(point(a), point(b)), r, stroke);
     };
     match icon {
+        Icon::Create => {
+            painter.circle_stroke(center, 8., stroke);
+            line(&[[-4., 0.], [4., 0.]]);
+            line(&[[0., -4.], [0., 4.]]);
+        }
+        Icon::Edit => {
+            line(&[
+                [-7., 6.],
+                [-6., 2.],
+                [4., -8.],
+                [8., -4.],
+                [-2., 6.],
+                [-7., 7.],
+                [-7., 6.],
+            ]);
+            line(&[[2., -6.], [6., -2.]]);
+        }
+        Icon::Profile => {
+            line(&[
+                [-8., 5.],
+                [-6., -4.],
+                [0., -7.],
+                [7., -3.],
+                [5., 6.],
+                [-8., 5.],
+            ]);
+            for xy in [[-8., 5.], [0., -7.], [5., 6.]] {
+                painter.circle_filled(point(xy), 1.8, color);
+            }
+        }
+        Icon::Plane => {
+            line(&[[-6., -7.], [-6., 5.], [5., 8.], [5., -4.], [-6., -7.]]);
+            line(&[[-9., 1.], [-2., -4.], [9., -1.], [2., 4.], [-9., 1.]]);
+        }
+        Icon::Box | Icon::Enclosure => {
+            line(&[
+                [-7., -4.],
+                [0., -8.],
+                [7., -4.],
+                [7., 4.],
+                [0., 8.],
+                [-7., 4.],
+                [-7., -4.],
+                [0., 0.],
+                [7., -4.],
+            ]);
+            line(&[[0., 0.], [0., 8.]]);
+            if matches!(icon, Icon::Enclosure) {
+                line(&[[-7., 0.], [0., 4.], [7., 0.]]);
+            }
+        }
+        Icon::Cylinder | Icon::Tube => {
+            line(&[
+                [-7., -5.],
+                [-3., -8.],
+                [3., -8.],
+                [7., -5.],
+                [3., -2.],
+                [-3., -2.],
+                [-7., -5.],
+                [-7., 5.],
+                [-3., 8.],
+                [3., 8.],
+                [7., 5.],
+                [7., -5.],
+            ]);
+            if matches!(icon, Icon::Tube) {
+                line(&[[-3., -5.], [0., -6.], [3., -5.], [0., -4.], [-3., -5.]]);
+            }
+        }
+        Icon::Sphere | Icon::Torus => {
+            painter.circle_stroke(center, 8., stroke);
+            if matches!(icon, Icon::Torus) {
+                painter.circle_stroke(center, 3.5, stroke);
+            } else {
+                line(&[[-7., -1.], [-3., 2.], [3., 2.], [7., -1.]]);
+                line(&[[0., -8.], [3., -4.], [3., 4.], [0., 8.]]);
+            }
+        }
+        Icon::Prism | Icon::Wedge => {
+            let height = if matches!(icon, Icon::Prism) {
+                -8.
+            } else {
+                -3.
+            };
+            line(&[
+                [-7., 4.],
+                [-5., height],
+                [1., 4.],
+                [-7., 4.],
+                [0., 8.],
+                [8., 8.],
+                [2., height + 4.],
+                [-5., height],
+            ]);
+            line(&[[1., 4.], [8., 8.]]);
+        }
+        Icon::Cone => {
+            line(&[
+                [-8., 5.],
+                [0., -8.],
+                [8., 5.],
+                [3., 8.],
+                [-3., 8.],
+                [-8., 5.],
+                [-3., 3.],
+                [3., 3.],
+                [8., 5.],
+            ]);
+        }
+        Icon::Rotate => {
+            line(&[
+                [6., -4.],
+                [3., -7.],
+                [-3., -7.],
+                [-7., -3.],
+                [-7., 3.],
+                [-3., 7.],
+                [3., 7.],
+                [7., 3.],
+            ]);
+            line(&[[1., -3.], [7., -3.], [7., -8.]]);
+        }
+        Icon::Scale => {
+            rect([-6., -3.], [3., 6.], 1.);
+            line(&[[-1., 1.], [7., -7.], [2., -7.]]);
+            line(&[[7., -7.], [7., -2.]]);
+        }
+        Icon::Mirror => {
+            line(&[[0., -8.], [0., 8.]]);
+            line(&[[-3., -6.], [-8., 5.], [-3., 5.], [-3., -6.]]);
+            line(&[[3., -6.], [8., 5.], [3., 5.], [3., -6.]]);
+        }
+        Icon::Repeat | Icon::Split => {
+            rect([-8., -5.], [-2., 5.], 1.);
+            rect([2., -5.], [8., 5.], 1.);
+            if matches!(icon, Icon::Split) {
+                line(&[[0., -8.], [0., 8.]]);
+            }
+        }
+        Icon::Union | Icon::Subtract | Icon::Intersection => {
+            let a = Rect::from_min_max(point([-8., -6.]), point([2., 5.]));
+            let b = Rect::from_min_max(point([-2., -3.]), point([8., 8.]));
+            let fill = color.gamma_multiply(0.52);
+            match icon {
+                Icon::Union => {
+                    painter.rect_filled(a, 1., fill);
+                    painter.rect_filled(b, 1., fill);
+                }
+                Icon::Subtract => {
+                    painter.rect_filled(Rect::from_min_max(a.min, point([-2., 5.])), 0., fill);
+                    painter.rect_filled(
+                        Rect::from_min_max(point([-2., -6.]), point([2., -3.])),
+                        0.,
+                        fill,
+                    );
+                }
+                _ => {
+                    painter.rect_filled(a.intersect(b), 0., fill);
+                }
+            }
+            painter.rect_stroke(a, 1., stroke);
+            painter.rect_stroke(b, 1., stroke);
+        }
+        Icon::Chamfer => line(&[
+            [-7., 7.],
+            [-7., -7.],
+            [2., -7.],
+            [7., -2.],
+            [7., 7.],
+            [-7., 7.],
+        ]),
+        Icon::Fillet => line(&[
+            [-7., 7.],
+            [-7., -7.],
+            [1., -7.],
+            [4., -6.],
+            [6., -4.],
+            [7., -1.],
+            [7., 7.],
+            [-7., 7.],
+        ]),
+        Icon::Repair => {
+            line(&[[-8., 6.], [0., -7.], [8., 6.], [-8., 6.]]);
+            line(&[[-3., 2.], [-1., 4.], [4., -1.]]);
+        }
+        Icon::Align => {
+            line(&[[-7., -8.], [-7., 8.]]);
+            rect([-4., -6.], [7., -2.], 0.);
+            rect([-4., 2.], [3., 6.], 0.);
+        }
+        Icon::Supports => {
+            line(&[
+                [-8., -4.],
+                [0., -8.],
+                [7., -5.],
+                [7., -2.],
+                [-8., 1.],
+                [-8., -4.],
+            ]);
+            for (x, y) in [(-5., 0.), (0., -1.), (5., -2.)] {
+                line(&[[x, y], [x, 7.]]);
+            }
+            line(&[[-8., 7.], [8., 7.]]);
+        }
+        Icon::Catalog => {
+            line(&[
+                [-8., -3.],
+                [-5., -8.],
+                [5., -8.],
+                [8., -3.],
+                [8., 0.],
+                [-8., 0.],
+                [-8., -3.],
+            ]);
+            line(&[[-7., 0.], [-7., 8.], [7., 8.], [7., 0.]]);
+            line(&[[-2., 8.], [-2., 3.], [2., 3.], [2., 8.]]);
+            line(&[[-3., -3.], [-2., -8.]]);
+            line(&[[3., -3.], [2., -8.]]);
+        }
         Icon::Tree => {
             rect([-8., -8.], [8., 8.], 2.);
             line(&[[-3., -8.], [-3., 8.]]);

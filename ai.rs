@@ -233,6 +233,7 @@ fn request(port: u16, project: &Project, prompt: &str, previous: Option<&str>) -
             let properties = args["properties"].as_object_mut()?;
             properties.remove("point");
             properties.remove("inward");
+            properties.remove("surface_inward");
             properties.insert("id".into(), json!({"const":face.id}));
             if requests_through(&prompt.to_lowercase()) {
                 properties.remove("limit");

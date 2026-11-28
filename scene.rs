@@ -109,9 +109,7 @@ impl Camera {
         let mut lower = [f32::INFINITY; 3];
         let mut upper = [f32::NEG_INFINITY; 3];
         for p in &project.parts {
-            if (selection && project.selection.contains(&p.id))
-                || (!selection && project.is_visible(p))
-            {
+            if project.is_visible(p) && (!selection || project.selection.contains(&p.id)) {
                 let (lo, hi) = p.mesh.bounds();
                 for i in 0..3 {
                     lower[i] = lower[i].min(lo[i] + p.pos[i]);
@@ -145,24 +143,45 @@ pub fn triangle_depth_after(origin: V3, ray: V3, tri: [V3; 3], minimum: f32) -> 
     let d = dot(b, q) / det;
     (u >= -1e-6 && v >= -1e-6 && u + v <= 1. + 1e-6 && d > minimum).then_some(d)
 }
-pub fn pick(camera: &Camera, rect: Rect, mouse: Pos2, project: &Project) -> Option<Face> {
-    let (origin, ray) = camera.ray(rect, mouse);
-    let mut hit = None;
-    let mut nearest = f32::INFINITY;
-    for part in project.parts.iter().filter(|p| project.is_visible(p)) {
-        let local = sub(origin, part.pos);
-        for (triangle, &tri) in part.mesh.tris.iter().enumerate() {
-            if let Some(d) = triangle_depth(local, ray, tri).filter(|&d| d < nearest) {
-                nearest = d;
+#[derive(Default)]
+pub struct Picker {
+    indexes: std::collections::HashMap<usize, crate::intersection::RayIndex>,
+}
+
+impl Picker {
+    pub fn pick(
+        &mut self,
+        camera: &Camera,
+        rect: Rect,
+        mouse: Pos2,
+        project: &Project,
+    ) -> Option<Face> {
+        let key = |p: &Part| std::sync::Arc::as_ptr(&p.mesh) as usize;
+        self.indexes.retain(|&address, _| {
+            project
+                .parts
+                .iter()
+                .any(|p| project.is_visible(p) && key(p) == address)
+        });
+        let (origin, ray) = camera.ray(rect, mouse);
+        let mut hit = None;
+        let mut nearest = f32::INFINITY;
+        for part in project.parts.iter().filter(|p| project.is_visible(p)) {
+            let local = sub(origin, part.pos);
+            let index = self
+                .indexes
+                .entry(key(part))
+                .or_insert_with(|| crate::intersection::RayIndex::new(part.mesh.clone()));
+            if let Some(triangle) = index.hit_triangle(local, ray, 0.01, &mut nearest) {
                 hit = Some(Face {
                     id: part.id,
                     triangle,
-                    point: add(local, scale(ray, d)),
+                    point: add(local, scale(ray, nearest)),
                 });
             }
         }
+        hit
     }
-    hit
 }
 
 pub struct Handle {
@@ -266,7 +285,9 @@ pub fn draw(
         for p in project.parts.iter().filter(|p| project.is_visible(p)) {
             let selected = project.selection.contains(&p.id);
             let hovered = hit.is_some_and(|h| h.id == p.id);
-            let base = if selected {
+            let base = if !p.support_for.is_empty() {
+                Color32::from_rgb(218, 152, 76)
+            } else if selected {
                 theme.accent
             } else if hovered {
                 Color32::from_rgb(104, 159, 210)

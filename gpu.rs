@@ -106,7 +106,9 @@ impl Renderer {
             .iter()
             .filter(|p| project.is_visible(p))
             .map(|p| {
-                let color = if project.selection.contains(&p.id) {
+                let color = if !p.support_for.is_empty() {
+                    Color32::from_rgb(218, 152, 76)
+                } else if project.selection.contains(&p.id) {
                     theme.accent
                 } else if hit.is_some_and(|f| f.id == p.id) {
                     Color32::from_rgb(104, 159, 210)

@@ -4,10 +4,23 @@ use manifold_csg::{CrossSection, Manifold};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+#[derive(Debug)]
+pub struct MissedCut(pub &'static str);
+
+impl std::fmt::Display for MissedCut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for MissedCut {}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Hole {
     pub point: V3,
     pub inward: V3,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_inward: Option<V3>,
     pub diameter: f32,
     pub depth: Option<f32>,
     #[serde(default = "crate::model::identity_xf")]
@@ -308,6 +321,15 @@ pub fn cut_range(input: &Mesh, point: V3, axis: V3, depth: Option<f32>) -> Resul
     Ok((start - 0.05, end + 0.05))
 }
 
+fn entry_slopes([u, v, axis]: [V3; 3], surface: V3) -> Option<[f64; 2]> {
+    let alignment = dot(axis, surface);
+    (alignment > 0.1).then(|| [u, v].map(|tangent| f64::from(-dot(tangent, surface) / alignment)))
+}
+
+fn entry_offset([x, y]: [f64; 2], [sx, sy]: [f64; 2]) -> f32 {
+    (x * sx + y * sy) as f32
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum CutLimit {
@@ -322,6 +344,7 @@ impl CutLimit {
         input: std::sync::Arc<Mesh>,
         point: V3,
         inward: V3,
+        surface_inward: Option<V3>,
         cut: &ProfileCut,
     ) -> Result<f32> {
         use crate::scene::{add, scale};
@@ -347,6 +370,11 @@ impl CutLimit {
             Self::ToOpposite => 0.,
         };
         let [u, v, axis] = cut_axes(inward, cut.angle)?;
+        let slopes = match surface_inward {
+            Some(surface) => entry_slopes([u, v, axis], unit(surface)?)
+                .ok_or(MissedCut("Вырез направлен вдоль поверхности или наружу"))?,
+            None => [0.; 2],
+        };
         let contour = cut.profile.contour()?;
         let index = crate::intersection::RayIndex::new(input.clone());
         let mut minimum = f32::INFINITY;
@@ -359,30 +387,40 @@ impl CutLimit {
             [[x, y], [(x + nx) * 0.5, (y + ny) * 0.5]]
         })) {
             let sample = add(point, add(scale(u, x as f32), scale(v, y as f32)));
-            let origin = add(sample, scale(axis, BIAS));
+            let surface = entry_offset([x, y], slopes);
+            let origin = add(sample, scale(axis, surface + BIAS));
             let mut entry = f32::INFINITY;
             index.hit_after(origin, scale(axis, -1.), 0., &mut entry);
-            ensure!(
-                (entry - BIAS).abs() <= BIAS,
-                "Профиль выходит за пределы начальной поверхности"
-            );
+            if (entry - BIAS).abs() > BIAS {
+                return Err(MissedCut("Профиль выходит за пределы начальной поверхности").into());
+            }
             let mut exit = f32::INFINITY;
             index.hit_after(origin, axis, 0., &mut exit);
-            ensure!(
-                exit.is_finite(),
-                "Под профилем не найдена противоположная поверхность"
-            );
-            minimum = minimum.min(exit + BIAS);
-            maximum = maximum.max(exit + BIAS);
+            if !exit.is_finite() {
+                return Err(
+                    MissedCut("Под профилем не найдена противоположная поверхность").into(),
+                );
+            }
+            let exit = surface + exit + BIAS;
+            minimum = minimum.min(self.end_at(surface, exit, reserve));
+            maximum = maximum.max(exit);
         }
         if !matches!(self, Self::ToOpposite) {
             // On each exit triangle, axial distance is affine in the plane of
             // the profile. The closest point is at a clipped triangle vertex.
-            minimum = minimum.min(closest_exit(&input, point, [u, v, axis], &contour));
+            minimum = minimum.min(closest_exit(
+                &input,
+                point,
+                [u, v, axis],
+                &contour,
+                |p, exit| {
+                    let entry = entry_offset(p, slopes);
+                    (exit > entry).then(|| self.end_at(entry, exit, reserve))
+                },
+            ));
         }
         let depth = match self {
-            Self::RemainingMm(_) => minimum - reserve,
-            Self::RemainingPercent(_) => minimum * (1. - reserve / 100.),
+            Self::RemainingMm(_) | Self::RemainingPercent(_) => minimum,
             Self::ToOpposite => maximum + BIAS,
         };
         ensure!(
@@ -390,6 +428,14 @@ impl CutLimit {
             "Заданный остаток превышает доступную толщину материала"
         );
         Ok(depth)
+    }
+
+    fn end_at(self, entry: f32, exit: f32, reserve: f32) -> f32 {
+        match self {
+            Self::RemainingMm(_) => exit - reserve,
+            Self::RemainingPercent(_) => entry + (exit - entry) * (1. - reserve / 100.),
+            Self::ToOpposite => exit,
+        }
     }
 }
 
@@ -402,7 +448,13 @@ fn inside_profile([x, y]: [f64; 2], contour: &[[f64; 2]]) -> bool {
     )
 }
 
-fn closest_exit(input: &Mesh, point: V3, basis: [V3; 3], contour: &[[f64; 2]]) -> f32 {
+fn closest_exit(
+    input: &Mesh,
+    point: V3,
+    basis: [V3; 3],
+    contour: &[[f64; 2]],
+    constraint: impl Fn([f64; 2], f32) -> Option<f32>,
+) -> f32 {
     let [u, v, axis] = basis;
     let project = |vertex| {
         let local = crate::scene::sub(vertex, point);
@@ -416,7 +468,7 @@ fn closest_exit(input: &Mesh, point: V3, basis: [V3; 3], contour: &[[f64; 2]]) -
                 (lo.min(point[axis]), hi.max(point[axis]))
             })
     });
-    let mut nearest = f64::INFINITY;
+    let mut nearest = f32::INFINITY;
     for tri in &input.tris {
         if dot(crate::model::normal(tri), axis) <= 1e-6 {
             continue;
@@ -428,8 +480,10 @@ fn closest_exit(input: &Mesh, point: V3, basis: [V3; 3], contour: &[[f64; 2]]) -
             continue;
         }
         for (i, &[x, y, z]) in projected.iter().enumerate() {
-            if z > 0. && inside_profile([x, y], contour) {
-                nearest = nearest.min(z);
+            if inside_profile([x, y], contour) {
+                if let Some(end) = constraint([x, y], z as f32) {
+                    nearest = nearest.min(end);
+                }
             }
             let [tx, ty, tz] = projected[(i + 1) % 3];
             let direction = [tx - x, ty - y];
@@ -443,15 +497,17 @@ fn closest_exit(input: &Mesh, point: V3, basis: [V3; 3], contour: &[[f64; 2]]) -
                 let p = cross2(delta, edge) / det;
                 let q = cross2(delta, direction) / det;
                 if (0. ..=1.).contains(&p) && (0. ..=1.).contains(&q) {
-                    let depth = z + p * (tz - z);
-                    if depth > 0. {
-                        nearest = nearest.min(depth);
+                    let depth = (z + p * (tz - z)) as f32;
+                    if let Some(end) =
+                        constraint([x + p * direction[0], y + p * direction[1]], depth)
+                    {
+                        nearest = nearest.min(end);
                     }
                 }
             }
         }
     }
-    nearest as f32
+    nearest
 }
 
 pub fn cut_profile(
@@ -459,14 +515,26 @@ pub fn cut_profile(
     point: V3,
     inward: V3,
     depth: Option<f32>,
+    surface_inward: Option<V3>,
     cut: &ProfileCut,
 ) -> Result<Mesh> {
     if let Some(pull) = &cut.pull {
         return pull_profile(input, point, inward, cut, pull);
     }
     let [u, v, axis] = cut_axes(inward, cut.angle)?;
-    let (start, end) = cut_range(input, point, axis, depth)?;
+    let (mut start, end) = cut_range(input, point, axis, depth)?;
     let contour = cut.profile.contour()?;
+    if depth.is_some() {
+        if let Some(surface) = surface_inward {
+            if let Some(slopes) = entry_slopes([u, v, axis], unit(surface)?) {
+                start = contour
+                    .iter()
+                    .map(|&p| entry_offset(p, slopes))
+                    .fold(0., f32::min)
+                    + start;
+            }
+        }
+    }
     let origin: V3 = std::array::from_fn(|i| point[i] + axis[i] * start);
     let tool = CrossSection::from_polygons(&[contour])
         .extrude(f64::from(end - start))
@@ -477,10 +545,9 @@ pub fn cut_profile(
     let base = solid(input)?;
     let result = base.difference(&tool);
     result.status()?;
-    ensure!(
-        result.volume() < base.volume() - 1e-5,
-        "Вырез не пересекает выбранную деталь"
-    );
+    if result.volume() >= base.volume() - 1e-5 {
+        return Err(MissedCut("Вырез не пересекает выбранную деталь").into());
+    }
     mesh(&result)
 }
 
@@ -548,19 +615,17 @@ fn pull_profile(
     };
     tool.status()?;
     let result = if additive {
-        ensure!(
-            base.intersection(&tool).volume() > 0.,
-            "Профиль не примыкает к материалу"
-        );
+        if base.intersection(&tool).volume() <= 0. {
+            return Err(MissedCut("Профиль не примыкает к материалу").into());
+        }
         base.union(&tool)
     } else {
         base.difference(&tool)
     };
     result.status()?;
-    ensure!(
-        (result.volume() - base.volume()).abs() > 1e-8,
-        "Профиль не меняет объём детали"
-    );
+    if (result.volume() - base.volume()).abs() <= 1e-8 {
+        return Err(MissedCut("Профиль не меняет объём детали").into());
+    }
     mesh(&result)
 }
 
@@ -648,7 +713,14 @@ pub fn unit(v: V3) -> Result<V3> {
 
 pub fn drill(input: &Mesh, hole: &Hole) -> Result<Mesh> {
     if let Some(profile) = &hole.profile {
-        return cut_profile(input, hole.point, hole.inward, hole.depth, profile);
+        return cut_profile(
+            input,
+            hole.point,
+            hole.inward,
+            hole.depth,
+            hole.surface_inward,
+            profile,
+        );
     }
     ensure!(
         hole.diameter.is_finite() && hole.diameter > 0.,

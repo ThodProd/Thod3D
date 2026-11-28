@@ -1,6 +1,6 @@
 [package]
 name = "thod3d"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2021"
 
 [[bin]]
@@ -9,6 +9,7 @@ path = "main.rs"
 
 [dependencies]
 eframe = "0.29"
+image = { version = "0.25", default-features = false, features = ["png"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 anyhow = "1"

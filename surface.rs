@@ -147,6 +147,13 @@ impl Knife {
                 tip - start,
                 Stroke::new(2.5_f32, Color32::from_rgb(240, 90, 70)),
             );
+            painter.text(
+                tip + eframe::egui::vec2(8., 7.),
+                eframe::egui::Align2::LEFT_TOP,
+                "Будет удалено",
+                eframe::egui::FontId::proportional(12.),
+                Color32::from_rgb(240, 90, 70),
+            );
         }
         let point = camera.project(rect, scene::add(part.pos, self.center)).0;
         let below = camera.project(rect, center).0;

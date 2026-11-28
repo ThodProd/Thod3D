@@ -1,4 +1,5 @@
 //! Типизированные команды и транзакции редактора.
+use crate::supports::Options as SupportArgs;
 use crate::{geometry, import, model::*, project_file};
 use anyhow::{bail, ensure, Context, Result};
 use schemars::{gen::SchemaSettings, JsonSchema};
@@ -120,6 +121,8 @@ impl Project {
             source: None,
             holes: Vec::new(),
             edge_finishes: Vec::new(),
+            support_for: Vec::new(),
+            credit: None,
             xf: IDENTITY,
         });
         self.next_id
@@ -360,7 +363,7 @@ args!(Resize {id:u32,w:Option<f32>,d:Option<f32>,h:Option<f32>,proportional:Opti
 args!(ConeArgs {r1:f32,r2:f32,h:f32,name:Option<String>});
 args!(TubeArgs {r_out:f32,r_in:f32,h:f32,name:Option<String>});
 args!(Pocket {id:u32,width:f32,height:f32,depth:Option<f32>,limit:Option<geometry::CutLimit>,point:Option<V3>,inward:Option<V3>});
-args!(ProfileArgs {id:u32,point:Option<V3>,inward:Option<V3>,depth:Option<f32>,limit:Option<geometry::CutLimit>,cut:geometry::ProfileCut});
+args!(ProfileArgs {id:u32,point:Option<V3>,inward:Option<V3>,surface_inward:Option<V3>,depth:Option<f32>,limit:Option<geometry::CutLimit>,cut:geometry::ProfileCut});
 args!(ProfileEdit {id:u32,index:usize,depth:Option<f32>,cut:geometry::ProfileCut});
 args!(CutLayer {
     id: u32,
@@ -600,12 +603,7 @@ pub fn registry() -> Vec<Command> {
         cmd!("rotate_part","Повернуть деталь вокруг её центра на degrees: 0=X 1=Y 2=Z. Параметры и отверстия сохраняются",Edit,Rotate,p,a,{
             let k=axis(a.axis)?;
             ensure!(a.degrees.is_finite(),"Некорректный угол");
-            let (i,j)=((k+1)%3,(k+2)%3);
-            let (s,c)=a.degrees.to_radians().sin_cos();
-            let snap=|x:f32| if x.abs()<1e-6 {0.} else {x};
-            let (s,c)=(snap(s),snap(c));
-            let mut m=IDENTITY; m[i][i]=c; m[i][j]=-s; m[j][i]=s; m[j][j]=c;
-            transform(p.edit(a.id)?,m)?; p.face=None;
+            transform(p.edit(a.id)?,axis_rotation(k,a.degrees))?; p.face=None;
             Ok(format!("Поворот на {}°",a.degrees))
         }, |id|json!({"id":id,"axis":2,"degrees":90})),
         cmd!("drop_to_bed","Уложить деталь на Z=0",Edit,Id,p,a,{
@@ -679,8 +677,8 @@ pub fn registry() -> Vec<Command> {
             let part=p.edit(a.id)?;
             let (point,inward)=cut_placement(part, face, a.point, a.inward)?;
             let circle=geometry::ProfileCut{profile:geometry::Profile::Ellipse{width:a.diameter,height:a.diameter},angle:0.,pull:None};
-            let depth=resolve_cut_depth(part, point, inward, a.depth, a.limit, &circle)?;
-            add_cut(part, point, inward, depth, a.diameter, None)?;
+            let depth=resolve_cut_depth(part, point, inward, a.depth, a.limit, &circle, None)?;
+            add_cut(part, point, inward, depth, a.diameter, None, None)?;
             p.face=None;
             Ok(format!("Деталь #{}: отверстие Ø{} мм, {}",a.id,a.diameter,depth.map_or_else(||"сквозное".into(),|d|format!("глубина {d} мм"))))
         }, |id|json!({"id":id,"diameter":5,"depth":null})),
@@ -689,17 +687,18 @@ pub fn registry() -> Vec<Command> {
             let part=p.edit(a.id)?;
             let (point,inward)=cut_placement(part, face, a.point, a.inward)?;
             let cut=geometry::ProfileCut{profile:geometry::Profile::Rectangle{width:a.width,height:a.height,radius:0.},angle:0.,pull:None};
-            let depth=resolve_cut_depth(part, point, inward, a.depth, a.limit, &cut)?;
-            add_cut(part,point,inward,depth,0.,Some(cut))?; p.face=None;
+            let depth=resolve_cut_depth(part, point, inward, a.depth, a.limit, &cut, None)?;
+            add_cut(part,point,inward,depth,0.,Some(cut),None)?; p.face=None;
             Ok(format!("Деталь #{}: прямоугольный вырез {}×{} мм, {}",a.id,a.width,a.height,depth.map_or_else(||"сквозной".into(),|d|format!("глубина {d} мм"))))
         }, |id|json!({"id":id,"width":20,"height":10,"depth":null})),
         cmd!("cut_profile","Вырез по профилю, для овала cut.profile={shape:ellipse,width:12,height:6}. point и inward независимо переопределяют размещение на выбранной грани. depth в мм, null для сквозного, либо limit: {remaining_mm:0.5}, {remaining_percent:10} или \"to_opposite\". cut.pull задаёт ход профиля: положительный наружу, отрицательный внутрь",Edit,ProfileArgs,p,a,{
             let face=p.face.filter(|face|face.id==a.id);
             let part=p.edit(a.id)?;
             let (point,inward)=cut_placement(part,face,a.point,a.inward)?;
-            let depth=resolve_cut_depth(part,point,inward,a.depth,a.limit,&a.cut)?;
+            let surface_inward=a.surface_inward.map(geometry::unit).transpose()?;
+            let depth=resolve_cut_depth(part,point,inward,a.depth,a.limit,&a.cut,surface_inward)?;
             let additive=a.cut.pull.as_ref().is_some_and(|pull|pull.distance>0.);
-            add_cut(part,point,inward,depth,0.,Some(a.cut))?;
+            add_cut(part,point,inward,depth,0.,Some(a.cut),surface_inward)?;
             p.face=None;
             Ok(format!("Деталь #{}: {}",a.id,if additive {"выдавливание профиля"} else {"вырез по профилю"}))
         }),
@@ -834,6 +833,19 @@ pub fn registry() -> Vec<Command> {
             let count=part.mesh.tris.len()-m.tris.len();bake(part,m);p.face=None;
             Ok(format!("Удалено треугольников: {count}"))
         }, |id|json!({"id":id})),
+        cmd!("generate_supports","Создать опоры для печати ниже нависающих поверхностей. overhang — угол от вертикали, spacing/radius/gap в мм",Edit,SupportArgs,p,a,{
+            let mut a=a;
+            a.ids.sort_unstable();a.ids.dedup();
+            let (mesh,count)=crate::supports::build(p,&a)?;
+            ensure!(count > 0,"Для выбранных деталей и этих параметров не найдено участков для опор.");
+            let old:Vec<_>=p.parts.iter().filter(|part|part.support_for==a.ids).map(|part|part.id).collect();
+            for id in old { remove(p,id); }
+            let label=if let [id]=a.ids.as_slice() { format!("Опоры · {}",p.part(*id)?.name) } else { "Опоры печати".into() };
+            let id=p.add(&label,Kind::Imported,[0.;3]);
+            let part=p.get(id)?;part.mesh=mesh.into();part.color=Some([218,152,76]);part.support_for=a.ids.clone();
+            a.ids.push(id);p.select(a.ids)?;
+            Ok(format!("Построено опор: {count}. Опоры находятся в отдельной детали."))
+        }, |id|json!({"ids":id.into_iter().collect::<Vec<_>>(),"overhang":50,"spacing":4,"radius":0.8,"gap":0.22,"from_model":false})),
         cmd!("measure","Габариты, число оболочек и проверка рёбер детали",Read,Id,p,a,{
             Ok(report(p.part(a.id)?))
         }, |id|json!({"id":id})),
@@ -977,6 +989,7 @@ fn resolve_cut_depth(
     depth: Option<f32>,
     limit: Option<geometry::CutLimit>,
     cut: &geometry::ProfileCut,
+    surface_inward: Option<V3>,
 ) -> Result<Option<f32>> {
     match limit {
         None => Ok(depth),
@@ -989,6 +1002,7 @@ fn resolve_cut_depth(
                 part.mesh.clone(),
                 point,
                 inward,
+                surface_inward,
                 cut,
             )?))
         }
@@ -1001,10 +1015,12 @@ fn add_cut(
     depth: Option<f32>,
     diameter: f32,
     profile: Option<geometry::ProfileCut>,
+    surface_inward: Option<V3>,
 ) -> Result<()> {
     let hole = geometry::Hole {
         point,
         inward,
+        surface_inward,
         diameter,
         depth,
         frame: part.xf,
@@ -1067,6 +1083,10 @@ fn boolean(p: &mut Project, id: u32, tool: u32, mode: BooleanMode) -> Result<Str
         BooleanMode::Difference => original.difference(&b),
         BooleanMode::Intersection => original.intersection(&b),
     };
+    ensure!(
+        mode != BooleanMode::Intersection || output.volume() > 1e-5,
+        "У выбранных деталей нет общего объёма. Сдвиньте одну из них, чтобы детали перекрылись."
+    );
     let m = geometry::mesh(&output)?;
     ensure!(
         mode != BooleanMode::Difference || output.volume() < original.volume() - 1e-5,

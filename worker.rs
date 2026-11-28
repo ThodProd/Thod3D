@@ -17,6 +17,10 @@ pub enum Job {
         project: Project,
         calls: Vec<Call>,
     },
+    LivePreview {
+        project: Project,
+        calls: Vec<Call>,
+    },
     Infer {
         project: Project,
         model: PathBuf,
@@ -24,6 +28,10 @@ pub enum Job {
     },
     Download {
         model: crate::model_catalog::Model,
+    },
+    CatalogPreview {
+        entry: crate::marketplace::Entry,
+        scale: f32,
     },
     File {
         project: Project,
@@ -62,8 +70,10 @@ pub struct Preview {
 #[derive(Serialize, Deserialize)]
 pub enum Output {
     Preview(Preview),
+    LivePreview(Option<Preview>),
     Inferred(ai::Plan, Preview),
     Model(PathBuf),
+    CatalogModel(Project, PathBuf),
     Note(String),
     ExportCheck(Call, String),
     Open(Project, PathBuf),
@@ -71,6 +81,13 @@ pub enum Output {
     Imported(Preview, PathBuf),
     Autosaved,
 }
+pub fn live_preview(project: Project, calls: &[Call], progress: &Path) -> Result<Option<Preview>> {
+    match preview(project, calls, progress) {
+        Err(err) if err.is::<crate::geometry::MissedCut>() => Ok(None),
+        result => result.map(Some),
+    }
+}
+
 pub fn preview(mut project: Project, calls: &[Call], progress: &Path) -> Result<Preview> {
     ensure!(calls.len() <= 256, "В последовательности больше 256 команд");
     let mut result = Preview {
@@ -128,6 +145,9 @@ pub fn run(dir: &Path) -> Result<()> {
             Job::Preview { project, calls } => {
                 Ok(Output::Preview(preview(project, &calls, &progress)?))
             }
+            Job::LivePreview { project, calls } => Ok(Output::LivePreview(live_preview(
+                project, &calls, &progress,
+            )?)),
             Job::Infer {
                 project,
                 model,
@@ -138,6 +158,10 @@ pub fn run(dir: &Path) -> Result<()> {
                 Ok(Output::Inferred(plan, output))
             }
             Job::Download { model } => Ok(Output::Model(ai::download(model, &progress)?)),
+            Job::CatalogPreview { entry, scale } => {
+                let (project, path) = crate::marketplace::prepare(&entry, scale, &progress)?;
+                Ok(Output::CatalogModel(project, path))
+            }
             Job::File { mut project, call } => {
                 ensure!(
                     commands::effect(&call.name)? == Effect::File,
