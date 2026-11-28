@@ -66,6 +66,9 @@ $loader = Get-ChildItem -LiteralPath (Join-Path $meta.target_directory "$target/
     Sort-Object LastWriteTime -Descending | Select-Object -First 1
 if (-not $loader) { throw 'В сборке отсутствует WebView2Loader.dll для окна маркета' }
 Copy-Item -LiteralPath $loader.FullName -Destination (Join-Path $stage 'app')
+$thumbnailDll = Join-Path $stage 'app/Thod3DThumbnail.dll'
+& (Get-Command g++).Source -std=c++17 -O2 -shared -static-libgcc -static-libstdc++ -o $thumbnailDll (Join-Path $root 'shell_thumbnail.cpp') -lole32 -lshell32 -luuid -lgdi32
+if ($LASTEXITCODE -or -not (Test-Path -LiteralPath $thumbnailDll)) { throw 'Не удалось собрать миниатюры Проводника' }
 $ffmpegZip = Join-Path $work "$ffmpegName.zip"
 if (-not (Test-Path -LiteralPath $ffmpegZip)) {
     $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/$ffmpegTag/$ffmpegName.zip"
@@ -99,6 +102,7 @@ $search = Split-Path $gcc -Parent
 $inspect = (Get-Command objdump).Source
 $visit = [Collections.Generic.Queue[string]]::new()
 $visit.Enqueue((Join-Path $stage 'app/thod3d.exe'))
+$visit.Enqueue($thumbnailDll)
 $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 while ($visit.Count -gt 0) {
     $image = $visit.Dequeue()

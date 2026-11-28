@@ -65,8 +65,32 @@ impl LocalCertificate {
         Ok(certificate)
     }
 
-    pub fn export(&self, file: PathBuf) -> Result<()> {
-        Ok(fs::write(file, &self.root)?)
+    pub fn export(&self, file: PathBuf, ios: bool) -> Result<()> {
+        if !ios {
+            return Ok(fs::write(file, &self.root)?);
+        }
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let certificate = STANDARD.encode(&self.root);
+        let profile = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>PayloadType</key><string>Configuration</string>
+  <key>PayloadVersion</key><integer>1</integer>
+  <key>PayloadIdentifier</key><string>com.thodprod.thod3d.camera</string>
+  <key>PayloadUUID</key><string>CF0836F2-CD3D-44A5-BB74-3A628A515C7C</string>
+  <key>PayloadDisplayName</key><string>Thod3D Camera</string>
+  <key>PayloadContent</key><array><dict>
+    <key>PayloadType</key><string>com.apple.security.root</string>
+    <key>PayloadVersion</key><integer>1</integer>
+    <key>PayloadIdentifier</key><string>com.thodprod.thod3d.camera.root</string>
+    <key>PayloadUUID</key><string>65DE5984-7DF5-43BB-9781-CB0C09D62C62</string>
+    <key>PayloadDisplayName</key><string>Thod3D Camera CA</string>
+    <key>PayloadContent</key><data>{certificate}</data>
+  </dict></array>
+</dict></plist>"#
+        );
+        Ok(fs::write(file, profile)?)
     }
 
     pub fn tls(self, ip: Ipv4Addr) -> Tls {
@@ -104,8 +128,15 @@ mod tests {
             Some(certificate.tls(ip)),
             eframe::egui::Context::default(),
         )?;
+        assert!(ureq::get(format!("{}status", session.address()))
+            .call()?
+            .status()
+            .is_success());
         assert!(agent
-            .get(format!("{}status", session.address))
+            .get(format!(
+                "{}status",
+                session.browser_camera().unwrap()
+            ))
             .call()?
             .status()
             .is_success());

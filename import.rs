@@ -6,6 +6,7 @@ use anyhow::{bail, ensure, Context, Result};
 use std::{collections::HashMap, fs, io::Read, path::Path};
 
 mod archive;
+pub mod blender;
 mod esx;
 mod obj;
 mod ply;
@@ -56,12 +57,16 @@ impl TextureSources {
     }
 }
 
+pub const NATIVE_FORMATS: &[&str] = &[
+    "stl", "obj", "3mf", "glb", "gltf", "fbx", "usd", "usda", "usdc", "usdz", "esx", "ply",
+];
 pub const FILE_FORMATS: &[&str] = &[
     "stl", "obj", "3mf", "glb", "gltf", "fbx", "usd", "usda", "usdc", "usdz", "esx", "ply",
+    "blend", "abc", "dae", "bvh", "svg", "x3d", "wrl", "3ds", "dxf", "ifc",
 ];
 pub const OPEN_FORMATS: &[&str] = &[
     "thod3d", "stl", "obj", "3mf", "glb", "gltf", "fbx", "usd", "usda", "usdc", "usdz", "esx",
-    "ply",
+    "ply", "blend", "abc", "dae", "bvh", "svg", "x3d", "wrl", "3ds", "dxf", "ifc",
 ];
 
 pub fn extension(path: &Path) -> String {
@@ -73,6 +78,11 @@ pub fn extension(path: &Path) -> String {
 
 pub fn is_model_file(path: &Path) -> bool {
     FILE_FORMATS.contains(&extension(path).as_str())
+}
+
+pub fn uses_blender(path: &Path) -> bool {
+    let ext = extension(path);
+    !NATIVE_FORMATS.contains(&ext.as_str()) && !matches!(ext.as_str(), "zip" | "thod3d")
 }
 
 pub fn can_animate(path: &Path) -> bool {
@@ -522,6 +532,8 @@ pub fn import_with_textures(
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("Деталь");
+    let converted = uses_blender(path).then(|| blender::convert(path)).transpose()?;
+    let path = converted.as_deref().unwrap_or(path);
     let before = p.parts.len();
     let mut has_animation = false;
     match extension(path).as_str() {

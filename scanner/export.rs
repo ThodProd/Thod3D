@@ -20,13 +20,12 @@ pub fn save(part: &Part, source: &Path, output: &Path, extension: &str) -> Resul
     let folder = output.parent().context("Нет папки экспорта")?;
     match extension {
         "ply" => {
-            let image = folder.join("texture.png");
-            ensure!(!image.exists(), "Выберите папку без texture.png");
-            let original = source
-                .parent()
-                .context("Нет папки результата")?
-                .join("texture.png");
-            write_new(&image, &fs::read(original)?)?;
+            if part.render_texture().is_some() {
+                let image = folder.join("texture.png");
+                ensure!(!image.exists(), "Выберите папку без texture.png");
+                let original = source.with_file_name("texture.png");
+                write_new(&image, &fs::read(original)?)?;
+            }
             fs::copy(source, output)?;
         }
         "stl" => part.mesh.write_stl(&part.name, output)?,

@@ -39,6 +39,8 @@ impl Editor {
             .open(&mut open)
             .resizable(true)
             .default_width(460.)
+            .default_height(510.)
+            .min_height(295.)
             .show(ctx, |ui| {
                 ui.label(format!(
                     "{} × {} пикселей",
@@ -62,7 +64,7 @@ impl Editor {
                 ui.add(
                     egui::Image::new(&*preview)
                         .max_width(ui.available_width())
-                        .max_height(310.),
+                        .max_height((ui.available_height() - 190.).max(92.)),
                 );
                 let before = self.adjustments;
                 ui.add(

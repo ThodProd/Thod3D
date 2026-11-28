@@ -285,7 +285,6 @@ impl Job {
             .keep();
         let photos = work.join("images");
         let workspace = work.join("scene");
-        let textured = work.join("result");
         let log = work.join("colmap.log");
         fs::create_dir_all(&photos)?;
         fs::create_dir_all(&workspace)?;
@@ -331,72 +330,126 @@ impl Job {
                 "--use_gpu",
                 "1",
             ]);
-        run(
+        let automatic = run(
             &mut command,
             &log,
             cancelled,
             status,
             "Восстановление положения камер, облака точек и сетки",
-        )?;
+        );
         let dense = workspace.join("dense");
-        let mut models = fs::read_dir(&dense).with_context(|| {
-            format!("COLMAP не сопоставил достаточно ракурсов из {count} кадров. Добавьте снимки с перекрытием деталей. Журнал: {}", log.display())
-        })?
+        ensure!(!cancelled.load(Ordering::Acquire), "Обработка отменена");
+        if !dense.is_dir() { automatic?; }
+        self.finish_mesh(&dense, &work, mesh_name, status, cancelled).with_context(|| {
+            format!("COLMAP · {count} кадров. Журнал: {}", log.display())
+        })
+    }
+
+    fn finish_mesh(
+        &self,
+        dense: &Path,
+        work: &Path,
+        mesh_name: &str,
+        status: &impl Fn(String),
+        cancelled: &AtomicBool,
+    ) -> Result<PathBuf> {
+        let log = work.join("colmap.log");
+        let mut models = fs::read_dir(dense)
+            .context("COLMAP не сопоставил ракурсы. Снимите объект с перекрытием соседних кадров")?
             .filter_map(std::result::Result::ok)
-            .map(|entry| entry.path().join(mesh_name))
-            .filter(|p| p.is_file())
+            .map(|entry| entry.path())
+            .filter(|dir| dir.is_dir())
             .collect::<Vec<_>>();
-        models.sort_by_key(|p| p.metadata().map_or(0, |m| m.len()));
-        let mesh = models.pop().with_context(|| {
-            format!("COLMAP не построил поверхность. Журнал: {}", log.display())
-        })?;
-        let source = if self.quality != Quality::Fine {
+        let mesh = models.iter().map(|dir| dir.join(mesh_name))
+            .filter_map(|path| ply_counts(&path).and_then(|(_, faces)| (faces > 0).then_some((faces, path))))
+            .max_by_key(|(faces, _)| *faces)
+            .map(|(_, path)| path);
+        let (mesh, reconstruction) = if let Some(mesh) = mesh {
+            let folder = mesh.parent().context("Нет папки поверхности")?.to_owned();
+            (mesh, folder)
+        } else {
+            models.sort_by_cached_key(|dir| std::cmp::Reverse(ply_counts(&dir.join("fused.ply")).map_or(0, |(points, _)| points)));
+            let mut fallback = None;
+            for reconstruction in models.iter().take(3) {
+                let cloud = reconstruction.join("fused.ply");
+                if !ply_counts(&cloud).is_some_and(|(points, _)| points >= 20) { continue; }
+                let recovered = work.join("recovered.ply");
+                let mut command = self.command("poisson_mesher");
+                command.arg("--input_path").arg(&cloud).arg("--output_path").arg(&recovered)
+                    .args(["--PoissonMeshing.trim", "0", "--PoissonMeshing.depth", "9"]);
+                let mesh = run(&mut command, &log, cancelled, status, "Восстановление поверхности из облака точек");
+                ensure!(!cancelled.load(Ordering::Acquire), "Обработка отменена");
+                if mesh.is_ok() && ply_counts(&recovered).is_some_and(|(_, faces)| faces > 0) {
+                    fallback = Some((recovered, reconstruction.clone()));
+                    break;
+                }
+            }
+            fallback.context("Облако точек слишком разрежено для поверхности. Снимите объект ближе и с большим перекрытием ракурсов")?
+        };
+        let mut source = mesh;
+        if self.quality != Quality::Fine {
             let reduced = work.join("reduced.ply");
             let mut command = self.command("mesh_simplifier");
             command
                 .arg("--input_path")
-                .arg(&mesh)
+                .arg(&source)
                 .arg("--output_path")
                 .arg(&reduced)
                 .args([
                     "--MeshSimplification.target_face_ratio",
                     self.quality.face_ratio(),
                 ]);
-            run(&mut command, &log, cancelled, status, "Оптимизация сетки")?;
-            reduced
-        } else {
-            mesh.clone()
-        };
-        let mut command = self.command("mesh_texturer");
-        command
-            .arg("--workspace_path")
-            .arg(mesh.parent().context("Нет папки поверхности")?)
-            .arg("--input_path")
-            .arg(&source)
-            .arg("--output_path")
-            .arg(&textured);
-        run(
-            &mut command,
-            &log,
-            cancelled,
-            status,
-            "UV-развёртка и проекция фотографий",
-        )?;
-        let output = textured.join("mesh.ply");
-        ensure!(
-            output.is_file() && textured.join("texture.png").is_file(),
-            "COLMAP не сохранил сетку и текстуру"
-        );
+            let reduced_ok = run(&mut command, &log, cancelled, status, "Оптимизация сетки");
+            ensure!(!cancelled.load(Ordering::Acquire), "Обработка отменена");
+            if reduced_ok.is_ok() && ply_counts(&reduced).is_some_and(|(_, faces)| faces > 0) {
+                source = reduced;
+            }
+        }
+        for (folder, scale, visibility) in [("result", "1", "3"), ("result-retry", "0.5", "1")] {
+            let textured = work.join(folder);
+            let mut command = self.command("mesh_texturer");
+            command.arg("--workspace_path").arg(&reconstruction)
+                .arg("--input_path").arg(&source).arg("--output_path").arg(&textured)
+                .args(["--MeshTextureMapping.texture_scale_factor", scale, "--MeshTextureMapping.min_visible_vertices", visibility]);
+            let result = run(&mut command, &log, cancelled, status, "UV-развёртка и проекция фотографий");
+            ensure!(!cancelled.load(Ordering::Acquire), "Обработка отменена");
+            let output = textured.join("mesh.ply");
+            if result.is_ok() && ply_counts(&output).is_some_and(|(_, faces)| faces > 0)
+                && image::ImageReader::open(textured.join("texture.png")).ok().and_then(|reader| reader.into_dimensions().ok()).is_some()
+            {
+                return Ok(output);
+            }
+        }
+        let output = work.join("mesh.ply");
+        fs::copy(source, &output)?;
         Ok(output)
     }
 
     fn command(&self, name: &str) -> Command {
-        let mut command = crate::worker::hidden(&self.engine);
+        let mut command = crate::process::hidden(&self.engine);
         if let Some(cwd) = self.engine.parent() {
             command.current_dir(cwd);
         }
         command.arg(name);
         command
+    }
+}
+
+fn ply_counts(path: &Path) -> Option<(usize, usize)> {
+    use std::io::{BufRead, BufReader};
+    let mut reader = BufReader::new(fs::File::open(path).ok()?.take(64 * 1024));
+    let mut line = String::new();
+    reader.read_line(&mut line).ok()?;
+    if line.trim() != "ply" { return None; }
+    let mut vertices = 0;
+    let mut faces = 0;
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).ok()? == 0 { return None; }
+        let row = line.trim();
+        if row == "end_header" { return Some((vertices, faces)); }
+        if let Some(count) = row.strip_prefix("element vertex ") { vertices = count.parse().ok()?; }
+        if let Some(count) = row.strip_prefix("element face ") { faces = count.parse().ok()?; }
     }
 }
 
@@ -415,7 +468,7 @@ fn extract_frames(
     ensure!(source.is_file() && (1..=512 * 1024 * 1024).contains(&source.len()),
         "Выберите непустое видео до 512 МиБ");
     let probe_log = work.join(format!("video-{index}-probe.log"));
-    let mut probe = crate::worker::hidden(&ffmpeg.with_file_name("ffprobe.exe"));
+    let mut probe = crate::process::hidden(&ffmpeg.with_file_name("ffprobe.exe"));
     probe.args([
         "-v", "error", "-protocol_whitelist", "file", "-format_whitelist", FORMATS,
         "-select_streams", "v:0", "-show_entries", "stream=duration:format=duration",
@@ -434,7 +487,7 @@ fn extract_frames(
         Quality::Fine => 2560,
     };
     let samples = tempfile::tempdir_in(work)?;
-    let mut decode = crate::worker::hidden(ffmpeg);
+    let mut decode = crate::process::hidden(ffmpeg);
     decode.args([
         "-hide_banner", "-nostdin", "-v", "error", "-filter_threads", "2", "-threads", "4",
         "-protocol_whitelist", "file", "-format_whitelist", FORMATS, "-i",
@@ -557,7 +610,7 @@ fn progress_line(path: &Path, seen: &mut u64) -> Result<Option<String>> {
 
 fn cancel(process: &mut Child) {
     #[cfg(windows)]
-    let _ = crate::worker::hidden(Path::new("taskkill.exe"))
+    let _ = crate::process::hidden(Path::new("taskkill.exe"))
         .args(["/PID", &process.id().to_string(), "/T", "/F"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -570,6 +623,22 @@ fn cancel(process: &mut Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires COLMAP and a dense workspace with an empty Poisson result"]
+    fn recovers_the_surface_before_texturing_when_poisson_trim_cleared_the_mesh() -> Result<()> {
+        let dense = PathBuf::from(std::env::var_os("THOD3D_TEST_RECOVER_SCAN").context("Missing dense scan fixture")?);
+        let engine = PathBuf::from(std::env::var_os("THOD3D_TEST_COLMAP").context("Missing COLMAP")?);
+        let folder = tempfile::tempdir()?;
+        let job = Job { folder: folder.path().to_owned(), source_photos: vec![], source_videos: vec![],
+            engine, ffmpeg: None, quality: Quality::Balanced, mesher: Mesher::Poisson };
+        let recovered = job.finish_mesh(&dense, folder.path(), "meshed-poisson.ply", &|step| println!("{step}"), &AtomicBool::new(false))?;
+        assert!(ply_counts(&recovered).is_some_and(|(_, faces)| faces > 0));
+        let mut project = crate::commands::Project::default();
+        crate::import::import(&mut project, &recovered, 1.)?;
+        assert!(project.parts[0].render_texture().is_some());
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires packaged FFmpeg and a real video fixture"]

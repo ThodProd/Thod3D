@@ -314,7 +314,7 @@ pub fn plan(model: &Path, p: &Project, prompt: &str, progress: &Path) -> Result<
     drop(socket);
     let logfile = fs::File::create(progress.with_extension("llama.log"))?;
     let mut server = Server(
-        crate::worker::hidden(&runtime)
+        crate::process::hidden(&runtime)
             .current_dir(runtime.parent().unwrap())
             .arg("--model")
             .arg(model)

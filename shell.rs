@@ -15,6 +15,9 @@ const CAPABILITIES: &str = r"Software\ThodProd\Thod3D\Capabilities";
 const REGISTERED: &str = r"Software\RegisteredApplications";
 const APPLICATION: &str = r"Applications\thod3d.exe";
 const APP_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\App Paths\thod3d.exe";
+const THUMBNAIL_HANDLER: &str = "{E357FCCD-A995-4576-B01F-234630154E96}";
+const THUMBNAIL_CLASS: &str = "{42D180AB-8714-4DE7-97EF-B325348AE7D2}";
+const THUMBNAIL_DLL: &str = "Thod3DThumbnail.dll";
 fn extensions() -> impl Iterator<Item = String> {
     crate::import::OPEN_FORMATS
         .iter()
@@ -102,7 +105,62 @@ fn register(user: &RegKey) -> Result<()> {
             )?;
     }
     registered.set_value(APP, &CAPABILITIES)?;
+    register_thumbnails(&classes, user, &exe)?;
     notify();
+    Ok(())
+}
+
+fn thumbnail_key(class: &str) -> String {
+    format!(r"{class}\ShellEx\{THUMBNAIL_HANDLER}")
+}
+
+fn external_thumbnail(class: &str) -> bool {
+    RegKey::predef(HKEY_CLASSES_ROOT).open_subkey(thumbnail_key(class)).ok()
+        .and_then(|key| key.get_value::<String, _>("").ok())
+        .is_some_and(|value| !value.trim().is_empty() && !value.eq_ignore_ascii_case(THUMBNAIL_CLASS))
+}
+
+fn register_thumbnails(classes: &RegKey, user: &RegKey, exe: &Path) -> Result<()> {
+    let dll = exe.with_file_name(THUMBNAIL_DLL);
+    ensure!(dll.is_file(), "В пакете отсутствует {THUMBNAIL_DLL}");
+    let class = create_owned(classes, &format!(r"CLSID\{THUMBNAIL_CLASS}"))?;
+    class.set_value("", &"Thod3D Model Thumbnail")?;
+    let server = class.create_subkey("InprocServer32")?.0;
+    server.set_value("", &dll.as_os_str())?;
+    server.set_value("ThreadingModel", &"Apartment")?;
+    let merged = RegKey::predef(HKEY_CLASSES_ROOT);
+    for extension in crate::import::NATIVE_FORMATS.iter().chain(["thod3d", "blend"].iter()) {
+        let extension = format!(".{extension}");
+        let association = merged.open_subkey(&extension).ok();
+        let user_choice = user.open_subkey(format!(
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{extension}\UserChoice"
+        )).ok().and_then(|key| key.get_value::<String, _>("ProgId").ok());
+        let default = association.as_ref().and_then(|key| key.get_value::<String, _>("").ok());
+        let system = format!(r"SystemFileAssociations\{extension}");
+        let path = thumbnail_key(&extension);
+        if external_thumbnail(&extension) || external_thumbnail(&system)
+            || user_choice.as_deref().is_some_and(external_thumbnail)
+            || default.as_deref().is_some_and(external_thumbnail)
+        {
+            delete_thumbnail(classes, &path)?;
+            continue;
+        }
+        if let Some(key) = optional(classes.open_subkey(&path))? {
+            if !owned(&key) {
+                continue;
+            }
+        }
+        create_owned(classes, &path)?.set_value("", &THUMBNAIL_CLASS)?;
+    }
+    Ok(())
+}
+
+fn delete_thumbnail(classes: &RegKey, path: &str) -> Result<()> {
+    if optional(classes.open_subkey(path))?.is_some_and(|key| {
+        owned(&key) && key.get_value::<String, _>("").is_ok_and(|value| value.eq_ignore_ascii_case(THUMBNAIL_CLASS))
+    }) {
+        optional(classes.delete_subkey_all(path))?;
+    }
     Ok(())
 }
 
@@ -133,6 +191,7 @@ fn unregister(user: &RegKey) -> Result<()> {
     }
     if let Some(classes) = optional(user.open_subkey_with_flags(CLASSES, KEY_READ | KEY_WRITE))? {
         for extension in extensions() {
+            delete_thumbnail(&classes, &thumbnail_key(&extension))?;
             if let Some(key) = optional(
                 classes
                     .open_subkey_with_flags(format!(r"{extension}\OpenWithProgids"), KEY_SET_VALUE),
@@ -142,6 +201,7 @@ fn unregister(user: &RegKey) -> Result<()> {
         }
         delete_owned(&classes, PROG_ID)?;
         delete_owned(&classes, APPLICATION)?;
+        delete_owned(&classes, &format!(r"CLSID\{THUMBNAIL_CLASS}"))?;
     }
     if let Some(registered) =
         optional(user.open_subkey_with_flags(REGISTERED, KEY_READ | KEY_WRITE))?

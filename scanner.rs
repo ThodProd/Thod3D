@@ -22,6 +22,8 @@ pub struct Scanner {
     ip: Option<Ipv4Addr>,
     session: Option<server::Session>,
     qr: Option<egui::TextureHandle>,
+    live_qr: Option<egui::TextureHandle>,
+    show_live_qr: bool,
     secure: bool,
     custom_tls: bool,
     host: String,
@@ -69,29 +71,10 @@ impl Scanner {
         let ip = self
             .ip
             .ok_or_else(|| anyhow::anyhow!("Не найден адрес локальной сети"))?;
-        let tls = self
-            .secure
-            .then(|| {
-                if !self.custom_tls {
-                    return Ok(camera_tls::LocalCertificate::prepare(ip)?.tls(ip));
-                }
-                let cert = self
-                    .cert
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("Выберите сертификат TLS в PEM"))?;
-                let key = self
-                    .key
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("Выберите ключ TLS в PEM"))?;
-                anyhow::Ok(server::Tls {
-                    domain: self.host.trim().to_owned(),
-                    cert: fs::read(cert)?,
-                    key: fs::read(key)?,
-                })
-            })
-            .transpose()?;
-        let session = server::Session::start(ip, tls, ctx.clone())?;
-        self.qr = Some(qr(ctx, &session.address)?);
+        let session = server::Session::start(ip, None, ctx.clone())?;
+        self.qr = Some(qr(ctx, session.address())?);
+        self.live_qr = None;
+        self.show_live_qr = false;
         self.session = Some(session);
         self.result = None;
         self.preview = None;
@@ -100,6 +83,37 @@ impl Scanner {
         self.started_revision = 0;
         self.imported = false;
         self.status = "Откройте QR-код камерой телефона в той же сети Wi-Fi.".into();
+        if self.secure {
+            self.enable_browser_camera(ctx)?;
+        }
+        Ok(())
+    }
+
+    fn enable_browser_camera(&mut self, ctx: &egui::Context) -> anyhow::Result<()> {
+        let ip = self.ip.ok_or_else(|| anyhow::anyhow!("Не найден адрес локальной сети"))?;
+        let tls = if self.custom_tls {
+                let cert = self
+                    .cert
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("Выберите сертификат TLS в PEM"))?;
+                let key = self
+                    .key
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("Выберите ключ TLS в PEM"))?;
+                server::Tls {
+                    domain: self.host.trim().to_owned(),
+                    cert: fs::read(cert)?,
+                    key: fs::read(key)?,
+                }
+        } else {
+            camera_tls::LocalCertificate::prepare(ip)?.tls(ip)
+        };
+        let session = self.session.as_mut().ok_or_else(|| anyhow::anyhow!("Сначала запустите сессию"))?;
+        session.enable_tls(tls, ctx.clone())?;
+        if let Some(address) = session.browser_camera() {
+            self.live_qr = Some(qr(ctx, address)?);
+            self.show_live_qr = true;
+        }
         Ok(())
     }
 
@@ -115,20 +129,16 @@ impl Scanner {
             self.engine = None;
             return;
         };
-        let mut source_photos = Vec::new();
-        let mut source_videos = Vec::new();
-        let folder = if let Some(session) = self.session.as_ref().filter(|_| !local) {
-            let state = session.state.lock().unwrap();
-            let photos = session.folder.join("photos");
-            source_photos.extend(state.photos.values().map(|photo| server::photo_path(&photos, &photo.id, photo.mime)));
-            source_videos.extend(state.videos.iter().filter(|(_, clip)| clip.complete)
-                .map(|(id, _)| session.folder.join("videos").join(format!("{id}.video"))));
-            self.started_revision = state.revision;
-            session.folder.clone()
+        let (folder, source_photos, source_videos) = if let Some(session) = self.session.as_ref().filter(|_| !local) {
+            let (folder, photos, videos, revision) = session.reconstruction_inputs();
+            self.started_revision = revision;
+            (folder, photos, videos)
         } else {
-            source_photos.clone_from(&self.local_photos);
-            source_videos.clone_from(&self.local_videos);
-            crate::project_file::data_dir().join("scan").join("local")
+            (
+                crate::project_file::data_dir().join("scan").join("local"),
+                self.local_photos.clone(),
+                self.local_videos.clone(),
+            )
         };
         if let Err(error) = fs::create_dir_all(&folder) {
             self.status = format!("Не удалось открыть папку сканера: {error}");
@@ -188,7 +198,11 @@ impl Scanner {
                         match result {
                             Ok(path) => {
                                 self.result = Some(path.clone());
-                                self.status = "Построены полигональная сетка и текстура.".into();
+                                self.status = if path.with_file_name("texture.png").is_file() {
+                                    "Построены полигональная сетка и текстура.".into()
+                                } else {
+                                    "Полигональная сетка готова. COLMAP не создал текстурный атлас.".into()
+                                };
                                 let (send, recv) = mpsc::channel();
                                 self.preview_pending = Some(recv);
                                 let ctx = ctx.clone();
@@ -239,10 +253,7 @@ impl Scanner {
     ) -> Option<PathBuf> {
         self.poll(ctx);
         if self.engine.is_some() && self.job.is_none() {
-            let mobile = self.session.as_ref().is_some_and(|session| {
-                let state = session.state.lock().unwrap();
-                state.finished && state.revision != self.started_revision
-            });
+            let mobile = self.session.as_ref().is_some_and(|session| session.received_new_scan(self.started_revision));
             if mobile || self.reconstruct_local {
                 self.start_reconstruction(ctx, !mobile);
             }
@@ -264,8 +275,12 @@ impl Scanner {
             .open(&mut open)
             .default_width(690.)
             .min_width(480.)
+            .default_height(515.)
+            .min_height(260.)
+            .max_height((ctx.screen_rect().height() * 0.82).max(280.))
+            .resizable(true)
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().max_height((ctx.screen_rect().height() * 0.79).max(280.)).show(ui, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     ui.heading("Сканирование телефоном");
                     self.connection(ui, theme);
                     ui.separator();
@@ -322,19 +337,29 @@ impl Scanner {
 
     fn connection(&mut self, ui: &mut egui::Ui, theme: Theme) {
         if let Some(session) = &self.session {
-            let state = session.state.lock().unwrap();
+            let state = session.status();
             let mut close = false;
+            let mut enable = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut self.show_live_qr, false, "Видео и фото");
+                if session.browser_camera().is_some() {
+                    ui.selectable_value(&mut self.show_live_qr, true, "Живая камера · HTTPS");
+                } else {
+                    enable = ui.button("Подключить живую камеру…").clicked();
+                }
+            });
             ui.horizontal_top(|ui| {
-                if let Some(qr) = &self.qr {
+                let texture = if self.show_live_qr { &self.live_qr } else { &self.qr };
+                if let Some(qr) = texture {
                     ui.add(egui::Image::new(qr).fit_to_exact_size(egui::vec2(150., 150.)));
                 }
                 ui.vertical(|ui| {
-                    let address = &session.address;
+                    let address = if self.show_live_qr { session.browser_camera().unwrap_or_else(|| session.address()) } else { session.address() };
                     ui.add(egui::Label::new(address).truncate())
                         .on_hover_text(address);
                     ui.horizontal(|ui| {
                         if ui.button("Копировать ссылку").clicked() {
-                            ui.ctx().copy_text(address.clone());
+                            ui.ctx().copy_text(address.to_owned());
                         }
                         close = ui
                             .add_enabled(self.job.is_none(), egui::Button::new("Завершить сессию"))
@@ -384,10 +409,14 @@ impl Scanner {
                     }
                 });
             });
-            let export_certificate = session.address.starts_with("https://") && !self.custom_tls
-                && ui.button("Сохранить сертификат для телефона…").clicked();
-            if session.address.starts_with("http://") {
-                ui.weak("Для живой камеры завершите сессию и включите HTTPS. Запись видео и загрузка файлов работают сейчас.");
+            let mut export = None;
+            if self.show_live_qr {
+                if !self.custom_tls {
+                    export = Self::certificate_buttons(ui);
+                }
+                ui.weak("После установки профиля или сертификата откройте этот QR-код и разрешите доступ к камере.");
+            } else {
+                ui.weak("Откройте QR-код и нажмите «Снять одно видео» или «Выбрать видео». Для этого режима сертификат не нужен.");
             }
             ui.collapsing("Принятые кадры", |ui| {
                 egui::ScrollArea::vertical()
@@ -404,13 +433,20 @@ impl Scanner {
                         }
                     });
             });
-            drop(state);
-            if export_certificate {
-                self.export_camera_certificate();
+            if let Some(ios) = export {
+                self.export_camera_certificate(ios);
+            }
+            if enable {
+                match self.enable_browser_camera(ui.ctx()) {
+                    Ok(()) => self.status = "Адрес живой камеры готов. Установите профиль iPhone или сертификат Android и откройте QR-код HTTPS.".into(),
+                    Err(error) => self.status = format!("Живая камера: {error:#}. Видео и фото доступны по обычному QR-коду."),
+                }
             }
             if close {
                 self.session = None;
                 self.qr = None;
+                self.live_qr = None;
+                self.show_live_qr = false;
                 self.status = "Локальный сервер остановлен. Исходные файлы сохранены.".into();
             }
             return;
@@ -443,8 +479,8 @@ impl Scanner {
         if self.secure {
             ui.checkbox(&mut self.custom_tls, "Использовать свой сертификат PEM");
             if !self.custom_tls {
-                if ui.add_enabled(self.ip.is_some(), egui::Button::new("Сохранить сертификат для телефона…")).clicked() {
-                    self.export_camera_certificate();
+                if let Some(ios) = Self::certificate_buttons(ui) {
+                    self.export_camera_certificate(ios);
                 }
                 ui.weak("Установите сохранённый сертификат на телефоне и разрешите доверие к нему. Затем откройте QR-код HTTPS и нажмите «Начать автосъёмку».");
                 ui.weak("На iPhone включите доверие в «Настройки → Основные → Об этом устройстве → Доверие сертификатам».");
@@ -485,14 +521,26 @@ impl Scanner {
         }
     }
 
-    fn export_camera_certificate(&mut self) {
+    fn certificate_buttons(ui: &mut egui::Ui) -> Option<bool> {
+        let mut export = None;
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Профиль iPhone…").clicked() { export = Some(true); }
+            if ui.button("Сертификат Android…").clicked() { export = Some(false); }
+        });
+        export
+    }
+
+    fn export_camera_certificate(&mut self, ios: bool) {
         let Some(ip) = self.ip else { return };
+        let extension = if ios { "mobileconfig" } else { "cer" };
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("Сертификат", &["cer"])
-            .set_file_name("Thod3D-Camera.cer")
+            .add_filter("Thod3D Camera", &[extension])
+            .set_file_name(format!("Thod3D-Camera.{extension}"))
             .save_file() else { return };
-        self.status = match camera_tls::LocalCertificate::prepare(ip).and_then(|certificate| certificate.export(path)) {
-            Ok(()) => "Сертификат сохранён. Перенесите его на телефон и включите доверие в настройках.".into(),
+        let path = crate::with_extension(path, extension);
+        self.status = match camera_tls::LocalCertificate::prepare(ip).and_then(|certificate| certificate.export(path, ios)) {
+            Ok(()) if ios => "Установите профиль на iPhone, затем включите его доверие в «Настройки → Основные → Об этом устройстве → Доверие сертификатам».".into(),
+            Ok(()) => "Сертификат сохранён. Установите его как сертификат CA в настройках Android.".into(),
             Err(error) => format!("Не удалось сохранить сертификат: {error:#}"),
         };
     }
@@ -593,7 +641,7 @@ impl Scanner {
         let ready = if local {
             self.local_photos.len() >= server::MIN_PHOTOS || !self.local_videos.is_empty()
         } else {
-            self.session.as_ref().is_some_and(|session| session.state.lock().unwrap().ready())
+            self.session.as_ref().is_some_and(server::Session::ready)
         };
         let label = if self.auto_started {
             "Построить заново"

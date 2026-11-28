@@ -37,7 +37,7 @@ pub(super) struct Photo {
     pub mime: &'static str,
 }
 
-#[derive(Default, Serialize)]
+#[derive(Clone, Default, Serialize)]
 pub(super) struct State {
     pub device: String,
     pub mode: String,
@@ -45,8 +45,9 @@ pub(super) struct State {
     pub videos: BTreeMap<String, Video>,
     pub bytes: u64,
     pub finished: bool,
-    pub revision: u64,
+    revision: u64,
     pub pending: usize,
+    secure_url: Option<String>,
 }
 
 impl State {
@@ -69,9 +70,12 @@ pub(super) struct Tls {
 }
 
 pub(super) struct Session {
-    pub address: String,
-    pub folder: PathBuf,
-    pub state: Arc<Mutex<State>>,
+    address: String,
+    secure_address: Option<String>,
+    folder: PathBuf,
+    state: Arc<Mutex<State>>,
+    prefix: String,
+    ip: Ipv4Addr,
     stop: Arc<AtomicBool>,
 }
 
@@ -82,6 +86,13 @@ impl Drop for Session {
 }
 
 pub(super) fn addresses() -> Vec<Ipv4Addr> {
+    let preferred = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok().and_then(|socket| {
+        socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
+        match socket.local_addr().ok()?.ip() {
+            std::net::IpAddr::V4(ip) => Some(ip),
+            _ => None,
+        }
+    });
     let mut values = if_addrs::get_if_addrs()
         .unwrap_or_default()
         .into_iter()
@@ -94,12 +105,42 @@ pub(super) fn addresses() -> Vec<Ipv4Addr> {
             _ => None,
         })
         .collect::<Vec<_>>();
-    values.sort_by_key(|ip| (ip.octets()[0] != 192, ip.is_link_local(), *ip));
+    values.sort_by_key(|ip| (Some(*ip) != preferred, ip.is_link_local(), ip.octets()[0] != 192, *ip));
     values.dedup();
     values
 }
 
 impl Session {
+    pub fn address(&self) -> &str {
+        &self.address
+    }
+
+    pub fn browser_camera(&self) -> Option<&str> {
+        self.secure_address.as_deref()
+    }
+
+    pub fn status(&self) -> State {
+        self.state.lock().unwrap().clone()
+    }
+
+    pub fn ready(&self) -> bool {
+        self.state.lock().unwrap().ready()
+    }
+
+    pub fn received_new_scan(&self, previous: u64) -> bool {
+        let state = self.state.lock().unwrap();
+        state.finished && state.revision != previous
+    }
+
+    pub fn reconstruction_inputs(&self) -> (PathBuf, Vec<PathBuf>, Vec<PathBuf>, u64) {
+        let state = self.state.lock().unwrap();
+        let folder = self.folder.join("photos");
+        let photos = state.photos.values().map(|photo| photo_path(&folder, &photo.id, photo.mime)).collect();
+        let videos = state.videos.iter().filter(|(_, clip)| clip.complete)
+            .map(|(id, _)| self.folder.join("videos").join(format!("{id}.video"))).collect();
+        (self.folder.clone(), photos, videos, state.revision)
+    }
+
     pub fn start(ip: Ipv4Addr, tls: Option<Tls>, ctx: eframe::egui::Context) -> Result<Self> {
         let mut random = [0u8; 20];
         getrandom::fill(&mut random)
@@ -111,47 +152,51 @@ impl Session {
         let folder = crate::project_file::data_dir()
             .join("scan")
             .join(&token[..20]);
-        let photos = folder.join("photos");
-        fs::create_dir_all(&photos)?;
-        let videos = folder.join("videos");
-        fs::create_dir_all(&videos)?;
-        let bind = SocketAddrV4::new(ip, 0);
-        let (server, origin) = if let Some(tls) = tls {
-            ensure!(
-                !tls.domain.is_empty()
-                    && tls
-                        .domain
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || b".-".contains(&c)),
-                "Введите имя хоста, указанное в доверенном сертификате"
-            );
-            let config = tiny_http::SslConfig {
-                certificate: tls.cert,
-                private_key: tls.key,
-            };
-            (
-                Server::https(bind, config)
-                    .map_err(|e| anyhow::anyhow!("Не удалось запустить HTTPS: {e}"))?,
-                format!("https://{}", tls.domain),
-            )
-        } else {
-            (
-                Server::http(bind)
-                    .map_err(|e| anyhow::anyhow!("Не удалось запустить локальный сервер: {e}"))?,
-                format!("http://{ip}"),
-            )
-        };
+        fs::create_dir_all(folder.join("photos"))?;
+        fs::create_dir_all(folder.join("videos"))?;
+        let server = Server::http(SocketAddrV4::new(ip, 0))
+            .map_err(|e| anyhow::anyhow!("Не удалось запустить локальный сервер: {e}"))?;
+        let prefix = format!("/s/{token}/");
         let port = server
             .server_addr()
             .to_ip()
             .context("Нет IPv4-адреса сессии")?
             .port();
-        let prefix = format!("/s/{token}/");
-        let address = format!("{origin}:{port}{prefix}");
-        let state = Arc::new(Mutex::new(State::default()));
-        let stop = Arc::new(AtomicBool::new(false));
-        let shared = state.clone();
-        let exit = stop.clone();
+        let mut session = Self {
+            address: format!("http://{ip}:{port}{prefix}"),
+            secure_address: None,
+            folder,
+            state: Arc::new(Mutex::new(State::default())),
+            prefix,
+            ip,
+            stop: Arc::new(AtomicBool::new(false)),
+        };
+        session.serve(server, ctx.clone());
+        if let Some(tls) = tls { session.enable_tls(tls, ctx)?; }
+        Ok(session)
+    }
+
+    pub fn enable_tls(&mut self, tls: Tls, ctx: eframe::egui::Context) -> Result<()> {
+        if self.secure_address.is_some() { return Ok(()); }
+        ensure!(!tls.domain.is_empty() && tls.domain.bytes().all(|c| c.is_ascii_alphanumeric() || b".-".contains(&c)),
+            "Введите имя хоста, указанное в доверенном сертификате");
+        let config = tiny_http::SslConfig { certificate: tls.cert, private_key: tls.key };
+        let server = Server::https(SocketAddrV4::new(self.ip, 0), config)
+            .map_err(|e| anyhow::anyhow!("Не удалось запустить HTTPS: {e}"))?;
+        let port = server.server_addr().to_ip().context("Нет IPv4-адреса HTTPS")?.port();
+        let address = format!("https://{}:{port}{}", tls.domain, self.prefix);
+        self.state.lock().unwrap().secure_url = Some(address.clone());
+        self.secure_address = Some(address);
+        self.serve(server, ctx);
+        Ok(())
+    }
+
+    fn serve(&self, server: Server, ctx: eframe::egui::Context) {
+        let prefix = self.prefix.clone();
+        let photos = self.folder.join("photos");
+        let videos = self.folder.join("videos");
+        let shared = self.state.clone();
+        let exit = self.stop.clone();
         std::thread::spawn(move || {
             while !exit.load(Ordering::Acquire) {
                 let request = match server.recv_timeout(Duration::from_millis(200)) {
@@ -163,12 +208,6 @@ impl Session {
                 ctx.request_repaint();
             }
         });
-        Ok(Self {
-            address,
-            folder,
-            state,
-            stop,
-        })
     }
 }
 
@@ -294,7 +333,7 @@ fn valid_id(id: &str) -> bool {
     (8..=48).contains(&id.len()) && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
 }
 
-pub(super) fn photo_path(folder: &Path, id: &str, mime: &str) -> PathBuf {
+fn photo_path(folder: &Path, id: &str, mime: &str) -> PathBuf {
     folder.join(format!(
         "{id}.{}",
         if mime == "image/jpeg" { "jpg" } else { "png" }
@@ -423,6 +462,7 @@ fn receive_photo(
             ensure!(expected == digest, "Контрольная сумма кадра не совпала");
         }
         let mut state = shared.lock().unwrap();
+        ensure!(!state.finished, "Съёмка завершена");
         if let Some(photo) = state.photos.get(id) {
             ensure!(photo.digest == digest, "Номер кадра уже занят");
             return Ok(photo.clone());

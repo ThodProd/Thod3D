@@ -8,7 +8,7 @@ use std::{
     fs,
     io::{BufReader, BufWriter},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
 };
 
 #[derive(Serialize, Deserialize)]
@@ -115,10 +115,11 @@ pub fn preview(mut project: Project, calls: &[Call], progress: &Path) -> Result<
                     !deferred,
                     "Файловые команды должны идти после правок и проверок"
                 );
-                let _ = fs::write(
-                    progress,
-                    format!("Операция {} из {} · {}", i + 1, calls.len(), call.name),
-                );
+                let progress_text = match (call.name.as_str(), call.args["path"].as_str()) {
+                    ("import", Some(path)) if crate::import::uses_blender(Path::new(path)) => "Импорт геометрии через Blender…".into(),
+                    _ => format!("Операция {} из {} · {}", i + 1, calls.len(), call.name),
+                };
+                let _ = fs::write(progress, progress_text);
                 let note = commands::call(&mut project, call)
                     .with_context(|| format!("{}: ошибка команды {}", i + 1, call.name))?;
                 result.notes.push(note);
@@ -129,15 +130,6 @@ pub fn preview(mut project: Project, calls: &[Call], progress: &Path) -> Result<
     }
     result.project = project;
     Ok(result)
-}
-pub fn hidden(path: &Path) -> Command {
-    let mut cmd = Command::new(path);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    cmd
 }
 pub fn run(dir: &Path) -> Result<()> {
     let input = BufReader::new(fs::File::open(dir.join("job.json"))?);
@@ -236,7 +228,7 @@ impl Process {
             BufWriter::new(fs::File::create(dir.path().join("job.json"))?),
             &job,
         )?;
-        let child = hidden(&std::env::current_exe()?)
+        let child = crate::process::hidden(&std::env::current_exe()?)
             .arg("--worker")
             .arg(dir.path())
             .stdin(Stdio::null())
@@ -296,7 +288,7 @@ impl Drop for Process {
                     .map(PathBuf::from)
                     .unwrap_or_else(|| PathBuf::from("C:/Windows"))
                     .join("System32/taskkill.exe");
-                let _ = hidden(&taskkill)
+                let _ = crate::process::hidden(&taskkill)
                     .args(["/PID", &self.child.id().to_string(), "/T", "/F"])
                     .output();
             }

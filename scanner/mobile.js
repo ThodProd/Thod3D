@@ -72,6 +72,9 @@ function setState(data) {
   saved = data.photos || {}
   clips = Object.values(data.videos || {}).filter(clip => clip.complete).length
   finished = data.finished
+  const live = el("live-link")
+  live.hidden = autoAvailable || !data.secure_url
+  if (data.secure_url) live.href = data.secure_url
   update()
   renderPhotos()
 }

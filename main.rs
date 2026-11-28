@@ -9,12 +9,14 @@ mod export3mf;
 mod geometry;
 mod gpu;
 mod import;
+mod import_dialog;
 mod intersection;
 mod live_edit;
 mod marketplace;
 mod model;
 mod model_catalog;
 mod motion;
+mod process;
 mod project_file;
 mod scanner;
 mod scene;
@@ -26,6 +28,7 @@ mod surface;
 mod tests;
 mod texture_edit;
 mod theme;
+mod thumbnail;
 mod tool_panel;
 mod worker;
 
@@ -71,6 +74,20 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
+    if path.as_deref() == Some(Path::new("--thumbnail")) {
+        let result = (|| -> anyhow::Result<()> {
+            let input = args.next().ok_or_else(|| anyhow::anyhow!("Нет исходной модели"))?;
+            let output = args.next().ok_or_else(|| anyhow::anyhow!("Нет пути к миниатюре"))?;
+            let size = args.next().and_then(|arg| arg.to_str()?.parse().ok())
+                .ok_or_else(|| anyhow::anyhow!("Неверный размер миниатюры"))?;
+            thumbnail::run(Path::new(&input), Path::new(&output), size)
+        })();
+        if let Err(error) = result {
+            eprintln!("{error:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if path.as_deref() == Some(Path::new("--target")) {
         path = args.next().map(PathBuf::from);
     }
@@ -109,7 +126,7 @@ fn main() -> eframe::Result {
                 }
             }
             if let Some(path) = path {
-                app.open(path);
+                app.open(path, &cc.egui_ctx);
             }
             Ok(Box::new(app))
         }),
@@ -217,7 +234,8 @@ struct App {
     queued_files: VecDeque<Call>,
     plan_text: Option<String>,
     export: Option<(Call, String)>,
-    import: Option<(PathBuf, f32, bool, import::TextureSources)>,
+    import: Option<import_dialog::Request>,
+    show_open: bool,
     file_info: bool,
     tool_windows: Vec<Tool>,
     moving: Option<(u32, V3)>,
@@ -297,6 +315,7 @@ impl App {
             plan_text: None,
             export: None,
             import: None,
+            show_open: false,
             file_info: false,
             tool_windows: Vec::new(),
             moving: None,
@@ -433,14 +452,14 @@ impl App {
             },
         );
     }
-    fn open(&mut self, path: PathBuf) {
+    fn open(&mut self, path: PathBuf, ctx: &egui::Context) {
         if path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("thod3d"))
         {
             self.decide(Decision::Open(path));
         } else {
-            self.import = Some((path, 1., false, import::TextureSources::default()));
+            self.import = Some(import_dialog::Request::new(path, ctx));
         }
     }
     fn decide(&mut self, decision: Decision) {
@@ -492,14 +511,59 @@ impl App {
             let _ = std::fs::remove_file(Self::recovery_path());
         }
     }
-    fn choose_open(&mut self) {
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Модели и проекты", import::OPEN_FORMATS)
-            .add_filter("Архив модели", &["zip"])
-            .add_filter("Проект Thod3D", &["thod3d"])
-            .pick_file()
-        {
-            self.open(path);
+    fn choose_open(&mut self, ctx: &egui::Context) {
+        if let Some(path) = import_dialog::pick(false) {
+            self.open(path, ctx);
+        }
+    }
+
+    fn open_window(&mut self, ctx: &egui::Context, theme: Theme) {
+        if !self.show_open { return; }
+        let mut selected = None;
+        let mut pick = None;
+        egui::Window::new("Открыть и импортировать")
+            .open(&mut self.show_open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size([486., 300.])
+            .min_size([405., 197.])
+            .default_pos(ctx.screen_rect().center() - egui::vec2(260., 169.))
+            .frame(import_dialog::window_frame(theme))
+            .show(ctx, |ui| {
+                theme.apply_to_ui(ui);
+                ui.label(RichText::new("Откройте модель или проект").size(20.).strong());
+                ui.add_space(10.);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add(chrome::primary("Выбрать файл…", theme)).clicked() { pick = Some(false); }
+                    if ui.button("Только проекты…").clicked() { pick = Some(true); }
+                });
+                ui.add_space(14.);
+                if !self.settings.recent_projects.is_empty() {
+                    ui.label(RichText::new("Недавние файлы").strong());
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                        for file in &self.settings.recent_projects {
+                            ui.horizontal(|ui| {
+                                let format = import::extension(&file.path).to_ascii_uppercase();
+                                ui.add_sized([62., 26.], egui::Label::new(RichText::new(format).color(theme.muted)).truncate());
+                                if ui.add_sized([ui.available_width(), 30.],
+                                    egui::Button::new(import_dialog::label(&file.path)).truncate())
+                                    .on_hover_text(file.path.display().to_string()).clicked()
+                                {
+                                    selected = Some(file.path.clone());
+                                }
+                            });
+                        }
+                    });
+                } else {
+                    ui.weak("Недавно открытые файлы появятся здесь.");
+                }
+            });
+        if let Some(project_only) = pick {
+            selected = import_dialog::pick(project_only);
+        }
+        if let Some(path) = selected {
+            self.show_open = false;
+            self.open(path, ctx);
         }
     }
     fn save(&mut self, as_new: bool) {
@@ -999,7 +1063,7 @@ impl App {
                     .on_hover_text("Открыть проект или модель · Ctrl+O")
                     .clicked()
                 {
-                    self.choose_open();
+                    self.show_open = true;
                 }
                 if ui
                     .button("Новый")
@@ -2724,7 +2788,6 @@ impl App {
         let body = matches!(p.kind, model::Kind::Body { .. });
         let holes = p.holes.clone();
         let locked = p.locked;
-        let animated = self.animation_source(id).is_some();
         ui.label(RichText::new(&p.name).strong().size(17.));
         if !p.support_for.is_empty() {
             ui.weak("Опоры печати. После изменения положения модели постройте их заново.");
@@ -2756,27 +2819,6 @@ impl App {
             ))
             .color(palette.muted),
         );
-        if animated {
-            if ui
-                .add_enabled(enabled, egui::Button::new("Просмотр анимации…"))
-                .clicked()
-            {
-                self.open_animation(id, ui.ctx());
-            }
-        }
-        if let Some(texture) = self
-            .project
-            .part(id)
-            .ok()
-            .and_then(|part| part.render_texture())
-        {
-            if ui
-                .add_enabled(enabled, egui::Button::new("Просмотр и правка текстуры…"))
-                .clicked()
-            {
-                self.texture_edit = Some(texture_edit::Editor::new(id, texture.clone()));
-            }
-        }
         ui.add_enabled_ui(enabled && !locked, |ui| self.position_fields(ui, id, pos));
         ui.add_enabled_ui(enabled && !locked, |ui| self.size_fields(ui, id, [w, d, h]));
         if let Some(face) = self.project.face.filter(|face| face.id == id) {
@@ -3177,7 +3219,6 @@ impl App {
                                 .unwrap_or(&self.project),
                         );
                     }
-                    self.texture_toggle(ui);
                 });
             });
         let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
@@ -3717,7 +3758,7 @@ impl App {
                                         .add(chrome::primary("Открыть 3D-модель", palette))
                                         .clicked()
                                     {
-                                        self.choose_open();
+                                        self.show_open = true;
                                     }
                                     if ui.button("Создать").clicked() {
                                         self.decide(Decision::New);
@@ -3766,7 +3807,7 @@ impl App {
                                             .on_hover_text(path.display().to_string())
                                             .clicked()
                                         {
-                                            self.open(path);
+                                            self.open(path, ui.ctx());
                                         }
                                     }
                                 }
@@ -3834,7 +3875,6 @@ impl App {
         }
         let mut fit = false;
         ui.horizontal(|ui| {
-            self.texture_toggle(ui);
             fit = ui.button("Вписать").clicked();
         });
         let motion = self.motion.as_mut().unwrap();
@@ -3887,6 +3927,10 @@ impl App {
             .movable(!cut_pinned)
             .default_pos([173., 63.])
             .default_width(255.)
+            .default_height(420.)
+            .min_height(180.)
+            .max_height(available_height)
+            .resizable(true)
             .show(ctx, |ui| {
                 ui.checkbox(&mut self.settings.cut_pinned, "Закрепить окно");
                 if !self.hole_mode
@@ -3897,7 +3941,7 @@ impl App {
                     self.activate_cut();
                 }
                 egui::ScrollArea::vertical()
-                    .max_height(available_height)
+                    .max_height((ui.available_height() - 91.).max(95.))
                     .show(ui, |ui| self.hole_panel(ui, palette, enabled));
                 if self.hole_mode {
                     ui.separator();
@@ -3910,6 +3954,10 @@ impl App {
             .movable(!knife_pinned)
             .default_pos([455., 63.])
             .default_width(240.)
+            .default_height(420.)
+            .min_height(180.)
+            .max_height(available_height)
+            .resizable(true)
             .show(ctx, |ui| {
                 ui.checkbox(&mut self.settings.knife_pinned, "Закрепить окно");
                 if self.knife.is_none()
@@ -3923,7 +3971,7 @@ impl App {
                     self.start_knife();
                 }
                 egui::ScrollArea::vertical()
-                    .max_height(available_height)
+                    .max_height((ui.available_height() - 91.).max(95.))
                     .show(ui, |ui| self.knife_panel(ui, palette, enabled));
                 if self.knife.is_some() {
                     ui.separator();
@@ -3968,13 +4016,13 @@ impl App {
                     .add_filter("Архив модели", &["zip"])
                     .pick_file()
                 {
-                    self.open(path);
+                    self.open(path, ctx);
                     self.market.open = false;
                 }
             }
             #[cfg(windows)]
             Some(marketplace::Action::ImportPath(path)) => {
-                self.open(path);
+                self.open(path, ctx);
                 self.market.open = false;
             }
             Some(marketplace::Action::Add) => {
@@ -4010,7 +4058,8 @@ impl App {
         }
     }
 
-    fn dialogs(&mut self, ctx: &egui::Context) {
+    fn dialogs(&mut self, ctx: &egui::Context, theme: Theme) {
+        self.open_window(ctx, theme);
         let previous = (
             self.settings.ruler_panel,
             self.settings.snap_panel,
@@ -4150,117 +4199,47 @@ impl App {
                 self.tool_windows.push(tool);
             }
         }
-        if self.motion.is_none() {
-            if let Some((path, mut scale, mut center, mut textures)) = self.import.take() {
-                let mut open = true;
-                let mut go = false;
-                let has_units = import::has_units(&path);
-                egui::Window::new("Импорт модели")
-                    .open(&mut open)
-                    .collapsible(false)
-                    .anchor(Align2::CENTER_CENTER, [0., 0.])
-                    .show(ctx, |ui| {
-                        ui.label(path.display().to_string());
-                        if has_units {
-                            ui.label("Единицы и расположение берутся из формата модели.");
-                        } else {
-                            ui.label("В формате нет единиц. Укажите единицы исходного файла.");
-                            ui.horizontal(|ui| {
-                                for (label, value) in
-                                    [("мм", 1.), ("см", 10.), ("дюймы", 25.4), ("м", 1000.)]
-                                {
-                                    ui.selectable_value(&mut scale, value, label);
-                                }
-                            });
-                        }
-                        ui.checkbox(&mut center, "Центрировать по X/Y и поставить на сетку");
-                        if matches!(
-                            import::extension(&path).as_str(),
-                            "obj"
-                                | "glb"
-                                | "gltf"
-                                | "fbx"
-                                | "usd"
-                                | "usdz"
-                                | "usda"
-                                | "usdc"
-                                | "zip"
-                        ) {
-                            ui.label("Внешние текстуры");
-                            ui.horizontal_wrapped(|ui| {
-                                if ui.button("Папка текстур…").clicked() {
-                                    if let Some(directory) = rfd::FileDialog::new().pick_folder() {
-                                        textures.directory = Some(directory);
-                                    }
-                                }
-                                if ui.button("Файлы текстур…").clicked() {
-                                    if let Some(files) = rfd::FileDialog::new()
-                                        .add_filter("Текстуры", &["png", "jpeg", "jpg"])
-                                        .pick_files()
-                                    {
-                                        textures.files = files;
-                                    }
-                                }
-                                if !textures.is_empty() && ui.button("Сбросить").clicked() {
-                                    textures = import::TextureSources::default();
-                                }
-                            });
-                            if let Some(directory) = &textures.directory {
-                                ui.add(
-                                    egui::Label::new(directory.display().to_string()).truncate(),
-                                )
-                                .on_hover_text(directory.display().to_string());
-                            }
-                            if !textures.files.is_empty() {
-                                ui.weak(format!("Выбрано файлов: {}", textures.files.len()));
-                            }
-                        }
-                        if ui.button("Импортировать").clicked() {
-                            go = true;
-                        }
-                        if import::can_animate(&path) && ui.button("Просмотр анимации…").clicked()
-                        {
-                            self.motion = Some(motion::Motion::open(
-                                path.clone(),
-                                textures.clone(),
-                                ctx.clone(),
-                            ));
-                        }
-                    });
-                if go {
-                    self.start(
-                        Job::Import {
-                            project: self.project.clone(),
-                            path,
-                            scale,
-                            center,
-                            textures,
-                        },
-                        JobMode::Edit,
-                    );
-                } else if open {
-                    self.import = Some((path, scale, center, textures));
+        if let Some(mut dialog) = self.import.take() {
+            match dialog.show(ctx, theme) {
+                import_dialog::Choice::Pending => self.import = Some(dialog),
+                import_dialog::Choice::Import => {
+                    self.motion = None;
+                    self.start(dialog.into_job(self.project.clone()), JobMode::Edit);
                 }
+                import_dialog::Choice::Cancel => {}
             }
         }
         if let Some((call, notes)) = self.export.take() {
             let mut go = false;
             let mut open = true;
+            let mut discard_export = false;
             egui::Window::new("Проверка перед экспортом")
                 .open(&mut open)
                 .collapsible(false)
-                .anchor(Align2::CENTER_CENTER, [0., 0.])
+                .default_size([460., 305.])
+                .min_size([344., 195.])
+                .default_pos(ctx.screen_rect().center() - egui::vec2(240., 172.))
+                .resizable(true)
+                .frame(import_dialog::window_frame(theme))
                 .show(ctx, |ui| {
-                    ui.label(call.args["path"].as_str().unwrap_or_default());
+                    let path = Path::new(call.args["path"].as_str().unwrap_or_default());
+                    ui.add(egui::Label::new(RichText::new(import_dialog::label(path)).size(18.).strong()).truncate())
+                        .on_hover_text(path.display().to_string());
+                    ui.add_space(8.);
+                    ui.weak("Сверьте габариты с рабочей областью принтера.");
                     egui::ScrollArea::vertical()
-                        .max_height(240.)
+                        .max_height((ui.available_height() - 48.).max(64.))
+                        .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.label(&notes);
                         });
-                    ui.label("Сверьте габариты с рабочей областью принтера.");
-                    if ui.button("Экспортировать").clicked() {
-                        go = true;
-                    }
+                    ui.separator();
+                    let mut cancel = false;
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        go = ui.add(chrome::primary("Экспортировать", theme)).clicked();
+                        cancel = ui.button("Отмена").clicked();
+                    });
+                    if cancel { discard_export = true; }
                 });
             if go {
                 self.start(
@@ -4270,7 +4249,7 @@ impl App {
                     },
                     JobMode::File,
                 );
-            } else if open {
+            } else if open && !discard_export {
                 self.export = Some((call, notes));
             }
         }
@@ -4468,6 +4447,7 @@ impl eframe::App for App {
             self.knife = None;
             self.tool_windows.clear();
             self.import = None;
+            self.show_open = false;
             self.export = None;
             self.review = None;
             self.plan_text = None;
@@ -4494,7 +4474,7 @@ impl eframe::App for App {
                 self.save(ctx.input(|i| i.modifiers.shift));
             }
             if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::O)) {
-                self.choose_open();
+                self.choose_open(ctx);
             }
             if ctx.input(|i| i.key_pressed(egui::Key::Delete)) && self.first().is_some() {
                 if self.hole_mode && self.cut.selected_vertex.is_some() {
@@ -4651,10 +4631,10 @@ impl eframe::App for App {
             if let Some(path) =
                 ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone()))
             {
-                self.open(path);
+                self.open(path, ctx);
             }
         }
-        self.dialogs(ctx);
+        self.dialogs(ctx, palette);
         self.operation_panels(ctx, palette, enabled);
         self.market_panel(ctx, palette, enabled);
         if let Some(path) = self.scanner.show(

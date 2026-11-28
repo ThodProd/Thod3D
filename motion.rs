@@ -152,10 +152,12 @@ impl Motion {
 
     pub fn controls(&mut self, ui: &mut egui::Ui) -> bool {
         let ctx = ui.ctx().clone();
+        let now = Instant::now();
         for response in self.receiver.try_iter() {
             self.busy = false;
             match response {
                 Response::Loaded(clips, project) => {
+                    self.last_tick = now;
                     self.frame_on_load = true;
                     self.project = Some(project);
                     self.sample.layers = clips
@@ -176,7 +178,6 @@ impl Motion {
                 }
             }
         }
-        let now = Instant::now();
         let delta = now.saturating_duration_since(self.last_tick).as_secs_f32();
         self.last_tick = now;
         if self.playing {
@@ -261,7 +262,7 @@ impl Motion {
             let timeline = ui.add(
                 egui::Slider::new(&mut self.sample.time, start..=end)
                     .suffix(" с")
-                    .fixed_decimals(2)
+                    .custom_formatter(|value, _| format!("{value:.2}"))
                     .text("Время"),
             );
             if timeline.changed() {
@@ -425,6 +426,39 @@ impl Motion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires an animated USDZ fixture"]
+    fn geometry_keeps_animating_while_playback_controls_are_visible() -> anyhow::Result<()> {
+        let source = PathBuf::from(std::env::var_os("THOD3D_TEST_USDZ")
+            .ok_or_else(|| anyhow::anyhow!("Missing animated USDZ fixture"))?);
+        let ctx = egui::Context::default();
+        let mut project = Project::default();
+        crate::import::import(&mut project, &source, 1.)?;
+        let mut motion = Motion::open(source, Default::default(), ctx.clone());
+        motion.attach(&project, project.parts[0].id);
+        let deadline = Instant::now() + Duration::from_secs(25);
+        let mut first = None;
+        while Instant::now() < deadline {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| { motion.controls(ui); });
+            });
+            if !motion.clips.is_empty() {
+                assert!(motion.playing, "the timeline stopped during playback");
+                if let Some(frame) = &motion.project {
+                    if let Some(part) = frame.parts.iter().filter(|part| part.mesh.tris.len() >= 200).max_by_key(|part| part.mesh.tris.len()) {
+                        let pose: Vec<_> = part.mesh.tris.iter().step_by(19).take(350).copied().collect();
+                        let first_pose = first.get_or_insert_with(|| pose.clone());
+                        if motion.sample.time > 0.1 && *first_pose != pose {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(47));
+        }
+        anyhow::bail!("Animated USDZ never advanced to another pose")
+    }
 
     #[test]
     fn clip_edits_roundtrip_in_the_project() -> anyhow::Result<()> {
