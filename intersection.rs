@@ -63,6 +63,65 @@ fn build(triangles: &[Bounds], ids: &mut [usize], offset: usize) -> Node {
     }
 }
 
+pub struct RayIndex {
+    pub mesh: std::sync::Arc<Mesh>,
+    root: Node,
+    ids: Vec<usize>,
+}
+
+impl RayIndex {
+    pub fn new(mesh: std::sync::Arc<Mesh>) -> Self {
+        let bounds: Vec<_> = mesh
+            .tris
+            .iter()
+            .map(|tri| {
+                let mut bounds = Bounds::empty();
+                for &p in tri {
+                    bounds.extend(p);
+                }
+                bounds
+            })
+            .collect();
+        let mut ids: Vec<_> = (0..bounds.len()).collect();
+        let root = build(&bounds, &mut ids, 0);
+        Self { mesh, root, ids }
+    }
+
+    pub fn hit(&self, origin: V3, ray: V3, nearest: &mut f32) {
+        self.search(&self.root, origin, ray, nearest);
+    }
+
+    fn search(&self, node: &Node, origin: V3, ray: V3, nearest: &mut f32) {
+        let (mut start, mut end) = (0_f32, *nearest);
+        for i in 0..3 {
+            if ray[i].abs() < 1e-9 {
+                if origin[i] < node.bounds.lo[i] || origin[i] > node.bounds.hi[i] {
+                    return;
+                }
+            } else {
+                let a = (node.bounds.lo[i] - origin[i]) / ray[i];
+                let b = (node.bounds.hi[i] - origin[i]) / ray[i];
+                start = start.max(a.min(b));
+                end = end.min(a.max(b));
+                if start > end {
+                    return;
+                }
+            }
+        }
+        if let Some(children) = &node.children {
+            for child in children.iter() {
+                self.search(child, origin, ray, nearest);
+            }
+        } else {
+            for &i in &self.ids[node.range.clone()] {
+                if let Some(depth) = crate::scene::triangle_depth(origin, ray, self.mesh.tris[i]) {
+                    *nearest = nearest.min(depth);
+                }
+            }
+        }
+    }
+}
+
 fn meets(a: &Tri, b: &Tri) -> bool {
     let ea = [sub(a[1], a[0]), sub(a[2], a[1]), sub(a[0], a[2])];
     let eb = [sub(b[1], b[0]), sub(b[2], b[1]), sub(b[0], b[2])];

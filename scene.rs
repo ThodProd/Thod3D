@@ -74,7 +74,7 @@ impl Camera {
             depth,
         )
     }
-    fn ray(&self, rect: Rect, mouse: Pos2) -> (V3, V3) {
+    pub fn ray(&self, rect: Rect, mouse: Pos2) -> (V3, V3) {
         let (right, up, forward) = self.axes();
         let screen = (mouse - rect.center()) / self.focal(rect);
         let offset = sub(scale(right, screen.x), scale(up, screen.y));
@@ -328,62 +328,6 @@ pub fn draw(
             );
         }
     }
-    if let Some(p) = project
-        .selection
-        .first()
-        .and_then(|id| project.part(*id).ok())
-        .filter(|p| p.visible)
-    {
-        let (lo, hi) = p.mesh.bounds();
-        let pos = moving
-            .filter(|m| m.0 == p.id)
-            .map_or(p.pos, |m| add(p.pos, m.1));
-        let corners: [Pos2; 8] = std::array::from_fn(|i| {
-            camera
-                .project(
-                    rect,
-                    add(
-                        pos,
-                        std::array::from_fn(|k| if i & (1 << k) == 0 { lo[k] } else { hi[k] }),
-                    ),
-                )
-                .0
-        });
-        for i in 0..8 {
-            for k in 0..3 {
-                if i & (1 << k) == 0 {
-                    painter.line_segment(
-                        [corners[i], corners[i | (1 << k)]],
-                        Stroke::new(0.6_f32, theme.accent),
-                    );
-                }
-            }
-        }
-        let [x, y, z] = p.mesh.size().map(|v| v / units.mm());
-        let label = painter.layout_no_wrap(
-            format!("{x:.3} × {y:.3} × {z:.3} {}", units.label()),
-            FontId::proportional(12.),
-            theme.text,
-        );
-        let origin = corners[7] + egui::vec2(8., -label.size().y - 6.);
-        let label_rect = Rect::from_min_size(origin, label.size()).expand2(egui::vec2(6., 3.));
-        painter.rect_filled(label_rect, 6., theme.main);
-        painter.galley(origin, label, theme.text);
-        dimensions(painter, rect, theme, camera, pos, lo, hi, units);
-    }
-    for anchors in &project.measurements {
-        let [a, b] = anchors.map(|anchor| {
-            let point = anchor.world(project)?;
-            Some(
-                moving
-                    .filter(|(id, _)| *id == anchor.id)
-                    .map_or(point, |(_, delta)| add(point, delta)),
-            )
-        });
-        if let (Some(a), Some(b)) = (a, b) {
-            dimension(painter, rect, theme, camera, a, b, theme.accent, units);
-        }
-    }
     axis_triad(painter, camera, rect, theme);
     painter.text(
         rect.left_bottom() + egui::vec2(12., -8.),
@@ -479,95 +423,6 @@ fn rulers(
             }
         }
     }
-}
-
-/// Размерная линия между двумя мировыми точками с подписью в мм.
-fn dimension(
-    painter: &egui::Painter,
-    rect: Rect,
-    theme: Theme,
-    camera: &Camera,
-    a: V3,
-    b: V3,
-    color: Color32,
-    units: Units,
-) {
-    let ((pa, da), (pb, db)) = (camera.project(rect, a), camera.project(rect, b));
-    if da <= 0.01 || db <= 0.01 {
-        return;
-    }
-    let span = sub(b, a);
-    let mm = dot(span, span).sqrt();
-    painter.line_segment([pa, pb], Stroke::new(1.6_f32, color));
-    for p in [pa, pb] {
-        painter.circle_filled(p, 3., color);
-    }
-    let mid = pa + (pb - pa) * 0.5;
-    let label = painter.layout_no_wrap(
-        format!("{} {}", fmt_mm(mm / units.mm()), units.label()),
-        FontId::proportional(12.),
-        theme.text,
-    );
-    let origin = mid - label.size() * 0.5;
-    let bg = Rect::from_min_size(origin, label.size()).expand2(egui::vec2(5., 2.));
-    painter.rect_filled(bg, 5., theme.main);
-    painter.rect_stroke(bg, 5., Stroke::new(1.0_f32, color));
-    painter.galley(origin, label, theme.text);
-}
-
-/// Три размера выделенной детали (X, Y, Z) на сторонах, обращённых к камере.
-fn dimensions(
-    painter: &egui::Painter,
-    rect: Rect,
-    theme: Theme,
-    camera: &Camera,
-    pos: V3,
-    lo: V3,
-    hi: V3,
-    units: Units,
-) {
-    let (_, _, forward) = camera.axes();
-    let span = (0..3).map(|k| hi[k] - lo[k]).fold(0., f32::max);
-    if span <= 0. {
-        return;
-    }
-    let off = span * 0.08;
-    let near_hi = |k: usize| forward[k] < 0.;
-    let edge = |k: usize| pos[k] + if near_hi(k) { hi[k] } else { lo[k] };
-    let side = |k: usize| if near_hi(k) { off } else { -off };
-    let z0 = pos[2] + lo[2];
-    let (ex, ey) = (edge(0), edge(1));
-    let (sx, sy) = (side(0), side(1));
-    dimension(
-        painter,
-        rect,
-        theme,
-        camera,
-        [pos[0] + lo[0], ey + sy, z0],
-        [pos[0] + hi[0], ey + sy, z0],
-        AXIS_COLORS[0],
-        units,
-    );
-    dimension(
-        painter,
-        rect,
-        theme,
-        camera,
-        [ex + sx, pos[1] + lo[1], z0],
-        [ex + sx, pos[1] + hi[1], z0],
-        AXIS_COLORS[1],
-        units,
-    );
-    dimension(
-        painter,
-        rect,
-        theme,
-        camera,
-        [ex + sx, ey + sy, z0],
-        [ex + sx, ey + sy, pos[2] + hi[2]],
-        AXIS_COLORS[2],
-        units,
-    );
 }
 
 /// Маленький индикатор осей в правом нижнем углу: X красная, Y зелёная, Z синяя (вверх).

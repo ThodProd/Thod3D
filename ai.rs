@@ -23,6 +23,8 @@ pub struct Settings {
     pub invert_orbit_y: bool,
     #[serde(default)]
     pub recent_projects: Vec<RecentFile>,
+    #[serde(default)]
+    pub local_models: Vec<PathBuf>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

@@ -444,6 +444,8 @@ fn surface_selection_and_layered_edits_preserve_the_source() -> Result<()> {
         depth: 6.,
         angle: 0.,
         azimuth: 0.,
+        offset: [0.; 3],
+        keep_positive: None,
     };
     for knife in [
         surface::Knife {
@@ -468,6 +470,58 @@ fn surface_selection_and_layered_edits_preserve_the_source() -> Result<()> {
         }
         assert!((total - cut_volume).abs() < 0.1);
     }
+    Ok(())
+}
+
+#[test]
+fn profile_pull_layers_reopen_and_plane_keeps_chosen_side() -> Result<()> {
+    let mut p = Project::default();
+    run(&mut p, "create_box", json!({"w":30,"d":30,"h":10}))?;
+    let volume =
+        |p: &Project, id| -> Result<f64> { Ok(geometry::solid(&p.part(id)?.mesh)?.volume()) };
+    for (point, distance) in [([10, 10, 10], 5.), ([22, 22, 10], -2.)] {
+        run(
+            &mut p,
+            "cut_profile",
+            json!({"id":1,"point":point,"inward":[0,0,-1],"depth":null,
+            "cut":{"angle":0,"profile":{"shape":"rectangle","width":4,"height":6,"radius":0},"pull":{"distance":distance}}}),
+        )?;
+    }
+    assert!((volume(&p, 1)? - 9072.).abs() < 0.03);
+    assert_eq!(p.part(1)?.mesh.topology(), (0, 0, 0, 0));
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("profile.thod3d");
+    project_file::save(&path, &p)?;
+    let mut opened = project_file::load(&path)?;
+    run(
+        &mut opened,
+        "set_cut_layer",
+        json!({"id":1,"index":0,"enabled":false}),
+    )?;
+    assert!((volume(&opened, 1)? - 8952.).abs() < 0.03);
+    for (keep, expected) in [(true, 4572.), (false, 4500.)] {
+        let mut split = p.clone();
+        run(
+            &mut split,
+            "separate_face",
+            json!({"id":1,"normal":[0,0,1],"offset":5,"keep_positive":keep}),
+        )?;
+        assert!(!split.part(1)?.visible);
+        assert_eq!(split.parts.len(), 2);
+        assert_eq!(split.part(2)?.mesh.topology(), (0, 0, 0, 0));
+        assert!((volume(&split, 2)? - expected).abs() < 0.03);
+    }
+    let mut symmetric = Project::default();
+    run(&mut symmetric, "create_box", json!({"w":30,"d":30,"h":10}))?;
+    run(
+        &mut symmetric,
+        "cut_profile",
+        json!({"id":1,"point":[15,15,10],"inward":[0,0,-1],
+        "cut":{"profile":{"shape":"rectangle","width":10,"height":10,"radius":0},
+        "pull":{"distance":8.,"symmetric":true,"taper":15.}}}),
+    )?;
+    assert!((9000. ..9400.).contains(&volume(&symmetric, 1)?));
+    assert!((symmetric.part(1)?.mesh.bounds().1[2] - 14.).abs() < 0.001);
     Ok(())
 }
 

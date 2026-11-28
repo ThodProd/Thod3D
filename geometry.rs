@@ -18,6 +18,16 @@ pub struct Hole {
     pub enabled: bool,
 }
 
+impl Hole {
+    pub fn title(&self) -> &'static str {
+        match &self.profile {
+            Some(cut) if cut.pull.as_ref().is_some_and(|pull| pull.distance > 0.) => "Выдавливание",
+            Some(_) => "Вырез",
+            None => "Отверстие",
+        }
+    }
+}
+
 fn enabled_by_default() -> bool {
     true
 }
@@ -122,6 +132,17 @@ pub struct ProfileCut {
     pub profile: Profile,
     #[serde(default)]
     pub angle: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull: Option<Pull>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Pull {
+    pub distance: f32,
+    #[serde(default)]
+    pub symmetric: bool,
+    #[serde(default)]
+    pub taper: f32,
 }
 
 pub fn cut_axes(inward: V3, angle: f32) -> Result<[V3; 3]> {
@@ -172,6 +193,9 @@ pub fn cut_profile(
     depth: Option<f32>,
     cut: &ProfileCut,
 ) -> Result<Mesh> {
+    if let Some(pull) = &cut.pull {
+        return pull_profile(input, point, inward, cut, pull);
+    }
     let [u, v, axis] = cut_axes(inward, cut.angle)?;
     let (start, end) = cut_range(input, point, axis, depth)?;
     let contour = cut.profile.contour()?;
@@ -188,6 +212,86 @@ pub fn cut_profile(
     ensure!(
         result.volume() < base.volume() - 1e-5,
         "Вырез не пересекает выбранную деталь"
+    );
+    mesh(&result)
+}
+
+fn pull_profile(
+    input: &Mesh,
+    point: V3,
+    inward: V3,
+    cut: &ProfileCut,
+    pull: &Pull,
+) -> Result<Mesh> {
+    let distance = pull.distance.abs();
+    ensure!(
+        (0.0001..=1e6).contains(&distance),
+        "Задайте ненулевую высоту профиля"
+    );
+    ensure!(
+        (-45. ..=45.).contains(&pull.taper),
+        "Допустимый уклон от −45° до 45°"
+    );
+    ensure!(
+        point.iter().all(|x| x.is_finite()),
+        "Некорректное положение профиля"
+    );
+    let [u, v, inward] = cut_axes(inward, cut.angle)?;
+    let contour = cut.profile.contour()?;
+    let profile = CrossSection::from_polygons(&[contour.clone()]);
+    let base = solid(input)?;
+    let additive = pull.distance > 0.;
+    let direction = if additive { -1. } else { 1. };
+    let extent = if pull.symmetric {
+        distance * 0.5
+    } else {
+        distance
+    };
+    let taper = f64::from(extent) * f64::from(pull.taper).to_radians().tan();
+    let mut end_scale = [1.; 2];
+    for i in 0..2 {
+        let radius = contour.iter().map(|p| p[i].abs()).fold(0., f64::max);
+        end_scale[i] = 1. - taper / radius;
+    }
+    ensure!(
+        end_scale.iter().all(|&s| s.is_finite() && s > 0.001),
+        "Уклон схлопывает профиль"
+    );
+    let overlap = (extent * 0.01).clamp(0.00001, 0.02);
+    let build = |sign: f32| {
+        let axis = inward.map(|x| x * sign);
+        let origin = std::array::from_fn(|i| point[i] - axis[i] * overlap);
+        let transform = [u, v, axis, origin];
+        Manifold::extrude_with_options(
+            &profile,
+            f64::from(extent + overlap),
+            0,
+            0.,
+            end_scale[0],
+            end_scale[1],
+        )
+        .transform(&std::array::from_fn(|i| f64::from(transform[i / 3][i % 3])))
+    };
+    let tool = build(direction);
+    let tool = if pull.symmetric {
+        tool.union(&build(-direction))
+    } else {
+        tool
+    };
+    tool.status()?;
+    let result = if additive {
+        ensure!(
+            base.intersection(&tool).volume() > 0.,
+            "Профиль не примыкает к материалу"
+        );
+        base.union(&tool)
+    } else {
+        base.difference(&tool)
+    };
+    result.status()?;
+    ensure!(
+        (result.volume() - base.volume()).abs() > 1e-8,
+        "Профиль не меняет объём детали"
     );
     mesh(&result)
 }

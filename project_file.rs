@@ -29,6 +29,12 @@ pub fn save(path: &Path, project: &Project) -> Result<()> {
     fs::create_dir_all(folder)?;
     let mut temp = tempfile::NamedTempFile::new_in(folder)?;
     let schema = if project.parts.iter().any(|part| {
+        part.holes
+            .iter()
+            .any(|hole| hole.profile.as_ref().is_some_and(|cut| cut.pull.is_some()))
+    }) {
+        3
+    } else if project.parts.iter().any(|part| {
         matches!(
             part.kind,
             crate::model::Kind::Torus { .. }
@@ -57,7 +63,7 @@ pub fn load(path: &Path) -> Result<Project> {
         serde_json::from_reader(std::io::BufReader::new(fs::File::open(path)?))?;
     if let Some(schema) = raw.get("schema") {
         ensure!(
-            matches!(schema.as_u64(), Some(1 | 2)),
+            matches!(schema.as_u64(), Some(1 | 2 | 3)),
             "Эта версия формата проекта не поддерживается"
         );
         raw = raw

@@ -347,6 +347,7 @@ args!(Plane {
     normal: V3,
     offset: f32
 });
+args!(Separate {id:u32,normal:V3,offset:f32,keep_positive:Option<bool>});
 args!(Trim {
     id: u32,
     normal: V3,
@@ -662,14 +663,15 @@ pub fn registry() -> Vec<Command> {
                 }
                 _=>bail!("Укажите одновременно point и inward"),
             };
-            let cut=geometry::ProfileCut{profile:geometry::Profile::Rectangle{width:a.width,height:a.height,radius:0.},angle:0.};
+            let cut=geometry::ProfileCut{profile:geometry::Profile::Rectangle{width:a.width,height:a.height,radius:0.},angle:0.,pull:None};
             add_cut(part,point,inward,a.depth,0.,Some(cut))?; p.face=None;
             Ok(format!("Деталь #{}: прямоугольный вырез {}×{} мм, {}",a.id,a.width,a.height,a.depth.map_or_else(||"сквозной".into(),|d|format!("глубина {d} мм"))))
         }, |id|json!({"id":id,"width":20,"height":10,"depth":null})),
-        cmd!("cut_profile","Вычесть профиль по направлению inward от локальной точки point. depth в мм или null для сквозного. Угол поворота профиля в градусах",Edit,ProfileArgs,p,a,{
+        cmd!("cut_profile","Профиль от локальной точки point по оси inward. depth в мм или null для сквозного. cut.pull задаёт ход профиля: положительный наружу, отрицательный внутрь",Edit,ProfileArgs,p,a,{
+            let additive=a.cut.pull.as_ref().is_some_and(|pull|pull.distance>0.);
             add_cut(p.edit(a.id)?,a.point,a.inward,a.depth,0.,Some(a.cut))?;
             p.face=None;
-            Ok(format!("Деталь #{}: вырез по профилю",a.id))
+            Ok(format!("Деталь #{}: {}",a.id,if additive {"выдавливание профиля"} else {"вырез по профилю"}))
         }),
         cmd!("edit_profile_cut","Изменить форму, угол или глубину сохранённого выреза. index начинается с 0",Edit,ProfileEdit,p,a,{
             let part=p.edit(a.id)?;
@@ -707,15 +709,24 @@ pub fn registry() -> Vec<Command> {
             p.select(vec![a.id,id])?;
             Ok(format!("Разрез: детали #{} и #{id}",a.id))
         }, |id|json!({"id":id,"normal":[0,0,1],"offset":5})),
-        cmd!("separate_face","Разделить замкнутую деталь плоскостью на два тела, сохранив исходную деталь скрытой",Edit,Plane,p,a,{
+        cmd!("separate_face","Выполнить замкнутый срез плоскостью, сохранив исходную деталь скрытой. keep_positive=null сохраняет обе стороны",Edit,Separate,p,a,{
             let part=p.edit(a.id)?;
             let n=geometry::unit(a.normal)?;
             ensure!(a.offset.is_finite(),"Некорректное положение плоскости");
             let solid=geometry::solid(&part.mesh)?;
             let (inside,outside)=solid.split_by_plane(n.map(f64::from), f64::from(a.offset-geometry::dot(n,part.pos)));
-            let (inside,outside)=(geometry::mesh(&inside)?,geometry::mesh(&outside)?);
+            let inside=geometry::mesh(&inside)?;
+            let outside=geometry::mesh(&outside)?;
             part.visible=false;
             let original=part.clone();
+            if let Some(positive)=a.keep_positive {
+                let id=duplicate(p,&original,0,0.," · срез");
+                let side=p.get(id)?;
+                bake(side,if positive {inside} else {outside});
+                side.visible=true;
+                p.select(vec![id])?;
+                return Ok(format!("Закрытый срез: деталь #{id}"));
+            }
             let first=duplicate(p,&original,0,0.," · сторона");
             let second=duplicate(p,&original,0,0.," · основа");
             let side=p.get(first)?; bake(side,outside); side.visible=true;

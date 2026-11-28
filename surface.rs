@@ -18,6 +18,8 @@ pub struct Knife {
     pub depth: f32,
     pub angle: f32,
     pub azimuth: f32,
+    pub offset: V3,
+    pub keep_positive: Option<bool>,
 }
 
 impl Knife {
@@ -26,8 +28,11 @@ impl Knife {
         let (s, c) = self.angle.to_radians().sin_cos();
         let normal = std::array::from_fn(|i| c * axis[i] + s * u[i]);
         let center = scene::add(
-            scene::add(self.center, part.pos),
-            scene::scale(axis, self.depth),
+            self.offset,
+            scene::add(
+                scene::add(self.center, part.pos),
+                scene::scale(axis, self.depth),
+            ),
         );
         Ok((center, normal))
     }
@@ -42,7 +47,7 @@ impl Knife {
         Ok(crate::command(
             "separate_face",
             serde_json::json!({
-                "id":part.id,"normal":normal,"offset":geometry::dot(center,normal)
+                "id":part.id,"normal":normal,"offset":geometry::dot(center,normal),"keep_positive":self.keep_positive
             }),
         ))
     }
@@ -79,10 +84,112 @@ impl Knife {
                 Stroke::new(1.5_f32, Color32::from_rgb(255, 181, 70)),
             ));
         }
+        let plane = scene::sub(center, part.pos);
+        for triangle in &part.mesh.tris {
+            if let Some([a, b]) = section_segment(*triangle, plane, normal) {
+                let (a, da) = camera.project(rect, scene::add(a, part.pos));
+                let (b, db) = camera.project(rect, scene::add(b, part.pos));
+                if da > 0.01 && db > 0.01 {
+                    painter.line_segment(
+                        [a, b],
+                        Stroke::new(1.7_f32, Color32::from_rgb(255, 185, 70)),
+                    );
+                }
+            }
+        }
+        if let Some(positive) = self.keep_positive {
+            let start = camera.project(rect, center).0;
+            let tip = camera
+                .project(
+                    rect,
+                    scene::add(
+                        center,
+                        scene::scale(normal, if positive { -reach * 0.3 } else { reach * 0.3 }),
+                    ),
+                )
+                .0;
+            painter.arrow(
+                start,
+                tip - start,
+                Stroke::new(2.5_f32, Color32::from_rgb(240, 90, 70)),
+            );
+        }
         let point = camera.project(rect, scene::add(part.pos, self.center)).0;
         let below = camera.project(rect, center).0;
         painter.arrow(point, below - point, Stroke::new(2_f32, Color32::GOLD));
     }
+
+    pub fn handles(
+        &mut self,
+        ui: &eframe::egui::Ui,
+        painter: &eframe::egui::Painter,
+        camera: &scene::Camera,
+        rect: eframe::egui::Rect,
+        part: &Part,
+    ) {
+        use eframe::egui::{self, Color32, Stroke};
+        let Ok((center, _)) = self.plane(part) else {
+            return;
+        };
+        let (start, depth) = camera.project(rect, center);
+        if depth <= 0.01 {
+            return;
+        }
+        for (axis, color) in [
+            Color32::LIGHT_RED,
+            Color32::LIGHT_GREEN,
+            Color32::LIGHT_BLUE,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut next = center;
+            next[axis] += 1.;
+            let step = camera.project(rect, next).0 - start;
+            if step.length_sq() < 0.04 {
+                continue;
+            }
+            let tip = start + step.normalized() * 47.;
+            if !rect.contains(tip) {
+                continue;
+            }
+            let handle = ui
+                .interact(
+                    egui::Rect::from_center_size(tip, egui::vec2(21., 21.)),
+                    ui.id().with(("knife-axis", axis)),
+                    egui::Sense::drag(),
+                )
+                .on_hover_text(format!("Сместить плоскость по {}", ["X", "Y", "Z"][axis]));
+            if handle.dragged() {
+                let delta = ui.input(|i| i.pointer.delta());
+                self.offset[axis] =
+                    (self.offset[axis] + delta.dot(step) / step.length_sq()).clamp(-1e6, 1e6);
+            }
+            painter.arrow(start, tip - start, Stroke::new(2_f32, color));
+        }
+    }
+}
+
+fn section_segment(triangle: [V3; 3], center: V3, normal: V3) -> Option<[V3; 2]> {
+    let depth = triangle.map(|p| geometry::dot(scene::sub(p, center), normal));
+    if depth.iter().all(|d| d.abs() < 1e-5) {
+        return None;
+    }
+    let mut points = Vec::new();
+    for i in 0..3 {
+        let j = (i + 1) % 3;
+        if depth[i].abs() < 1e-5 {
+            points.push(triangle[i]);
+        }
+        if depth[i] * depth[j] < 0. && depth[i].abs() >= 1e-5 && depth[j].abs() >= 1e-5 {
+            let t = depth[i] / (depth[i] - depth[j]);
+            points.push(scene::add(
+                triangle[i],
+                scene::scale(scene::sub(triangle[j], triangle[i]), t),
+            ));
+        }
+    }
+    points.try_into().ok()
 }
 
 pub fn patch(part: &Part, triangle: usize) -> Option<Patch> {
