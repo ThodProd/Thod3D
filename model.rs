@@ -68,7 +68,7 @@ pub struct Mesh {
 }
 
 impl Mesh {
-    fn transform(&mut self, matrix: &M3) {
+    pub(crate) fn transform(&mut self, matrix: &M3) {
         if *matrix == IDENTITY {
             return;
         }

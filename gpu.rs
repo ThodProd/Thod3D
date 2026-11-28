@@ -16,6 +16,7 @@ use std::{
 
 pub struct Renderer(Arc<Mutex<State>>);
 struct State {
+    textures_visible: bool,
     program: glow::Program,
     vao: glow::VertexArray,
     matrix: glow::UniformLocation,
@@ -85,6 +86,10 @@ void main(){
 }";
 
 impl Renderer {
+    pub fn set_textures_visible(&self, visible: bool) {
+        self.0.lock().unwrap().textures_visible = visible;
+    }
+
     pub fn new(gl: &glow::Context) -> Result<Self, String> {
         unsafe {
             let program = gl.create_program()?;
@@ -116,6 +121,7 @@ impl Renderer {
                     .ok_or_else(|| format!("Отсутствует {name}"))
             };
             Ok(Self(Arc::new(Mutex::new(State {
+                textures_visible: true,
                 program,
                 vao,
                 matrix: uniform("projection")?,
@@ -276,7 +282,7 @@ impl State {
                     gl.vertex_attrib_pointer_f32(attr, size, glow::FLOAT, false, 44, offset);
                 }
                 gl.uniform_3_f32_slice(Some(&self.offset), &p.position);
-                if let Some(map) = &p.texture {
+                if let Some(map) = p.texture.as_ref().filter(|_| self.textures_visible) {
                     let pixels = &map.image;
                     let key = Arc::as_ptr(pixels) as usize;
                     let (_, texture, recent) = self.textures.entry(key).or_insert_with(|| {
@@ -312,7 +318,8 @@ impl State {
                 } else {
                     gl.uniform_1_i32(Some(&self.use_texture), 0);
                 }
-                let appearance = p.texture.is_some() || p.colors.is_some();
+                let appearance =
+                    (self.textures_visible && p.texture.is_some()) || p.colors.is_some();
                 gl.uniform_1_i32(Some(&self.use_colors), i32::from(p.colors.is_some()));
                 gl.uniform_1_f32(
                     Some(&self.selection),

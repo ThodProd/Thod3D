@@ -1,4 +1,4 @@
-use crate::{commands::Project, gpu::Renderer, import::Asset, scene::Camera, theme::Theme};
+use crate::{commands::Project, import::Asset, scene::Camera};
 use eframe::egui;
 use std::{
     path::PathBuf,
@@ -30,7 +30,8 @@ pub struct Motion {
     busy: bool,
     playing: bool,
     project: Option<Project>,
-    camera: Camera,
+    frame_on_load: bool,
+    targets: Vec<u32>,
     error: Option<String>,
 }
 
@@ -105,17 +106,19 @@ impl Motion {
             busy: true,
             playing: false,
             project: None,
-            camera: Camera::default(),
+            frame_on_load: false,
+            targets: Vec::new(),
             error: None,
         }
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, theme: Theme, renderer: Option<&Renderer>) -> bool {
+    pub fn controls(&mut self, ui: &mut egui::Ui) -> bool {
+        let ctx = ui.ctx().clone();
         for response in self.receiver.try_iter() {
             self.busy = false;
             match response {
                 Response::Loaded(clips, project) => {
-                    self.camera.frame(&project, false);
+                    self.frame_on_load = true;
                     self.project = Some(project);
                     self.sample.layers = clips
                         .first()
@@ -138,111 +141,82 @@ impl Motion {
             ctx.request_repaint_after(Duration::from_millis(32));
         }
         let mut open = true;
-        egui::Window::new("Анимация модели")
-            .open(&mut open)
-            .default_width(760.)
-            .min_width(420.)
-            .show(ctx, |ui| {
-                ui.heading(&self.label);
-                if let Some(error) = &self.error {
-                    ui.label(error);
-                }
-                if let Some(project) = &self.project {
-                    let (response, painter) = ui.allocate_painter(
-                        egui::vec2(
-                            ui.available_width(),
-                            (ctx.screen_rect().height() * 0.48).clamp(180., 520.),
-                        ),
-                        egui::Sense::drag(),
-                    );
-                    if response.dragged() {
-                        self.camera
-                            .orbit(ui.input(|input| input.pointer.delta()), false);
-                    }
-                    if response.hovered() {
-                        let scroll = ui.input(|input| input.smooth_scroll_delta.y);
-                        self.camera.distance =
-                            (self.camera.distance * (-scroll * 0.002).exp()).clamp(0.1, 1e7);
-                    }
-                    painter.rect_filled(response.rect, 9., theme.scene);
-                    crate::scene::draw(
-                        &painter,
-                        response.rect,
-                        project,
-                        theme,
-                        &self.camera,
-                        None,
-                        None,
-                        renderer,
-                        None,
-                    );
-                    if self.clips.is_empty() {
-                        ui.weak("Файл содержит статическую сцену без клипов.");
-                    }
-                } else if self.busy {
-                    ui.spinner();
-                    ui.label("Читается сцена и анимация…");
-                }
-                if !self.clips.is_empty() {
-                    let before = self.sample.clip;
-                    ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .button(if self.playing {
-                                "Пауза"
-                            } else {
-                                "Воспроизвести"
-                            })
-                            .clicked()
-                        {
-                            self.playing = !self.playing;
-                        }
-                        if ui.button("Сначала").clicked() {
-                            self.sample.time = 0.;
-                        }
-                        egui::ComboBox::from_id_salt("motion-clip")
-                            .selected_text(&self.clips[self.sample.clip].name)
-                            .show_ui(ui, |ui| {
-                                for (index, clip) in self.clips.iter().enumerate() {
-                                    ui.selectable_value(&mut self.sample.clip, index, &clip.name);
-                                }
-                            });
-                    });
-                    let clip = &self.clips[self.sample.clip];
-                    if before != self.sample.clip {
-                        self.sample.layers = vec![true; clip.layers.len()];
-                        self.sample.time = 0.;
-                    }
-                    let timeline = ui.add(
-                        egui::Slider::new(&mut self.sample.time, 0.0..=clip.duration.max(0.001))
-                            .suffix(" с")
-                            .fixed_decimals(2)
-                            .text("Время"),
-                    );
-                    if timeline.dragged() {
-                        self.playing = false;
-                    }
-                    if !clip.layers.is_empty() {
-                        ui.collapsing("Слои анимации FBX", |ui| {
-                            for (index, (active, name)) in self
-                                .sample
-                                .layers
-                                .iter_mut()
-                                .zip(clip.layers.iter())
-                                .enumerate()
-                            {
-                                ui.checkbox(
-                                    active,
-                                    if name.is_empty() {
-                                        format!("Слой {}", index + 1)
-                                    } else {
-                                        name.clone()
-                                    },
-                                );
-                            }
-                        });
-                    }
-                }
+        ui.horizontal(|ui| {
+            ui.strong("Анимация");
+            ui.add(egui::Label::new(&self.label).truncate());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                open = !ui.button("Закрыть").on_hover_text("Esc").clicked();
             });
+        });
+        if let Some(error) = &self.error {
+            ui.label(error);
+        } else if self.project.is_none() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Читается сцена и анимация…");
+            });
+        } else if self.clips.is_empty() {
+            ui.weak("Файл содержит статическую сцену без клипов.");
+        }
+        if !self.clips.is_empty() {
+            let before = self.sample.clip;
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button(if self.playing {
+                        "Пауза"
+                    } else {
+                        "Воспроизвести"
+                    })
+                    .clicked()
+                {
+                    self.playing = !self.playing;
+                }
+                if ui.button("Сначала").clicked() {
+                    self.sample.time = 0.;
+                }
+                egui::ComboBox::from_id_salt("motion-clip")
+                    .selected_text(&self.clips[self.sample.clip].name)
+                    .show_ui(ui, |ui| {
+                        for (index, clip) in self.clips.iter().enumerate() {
+                            ui.selectable_value(&mut self.sample.clip, index, &clip.name);
+                        }
+                    });
+            });
+            let clip = &self.clips[self.sample.clip];
+            if before != self.sample.clip {
+                self.sample.layers = vec![true; clip.layers.len()];
+                self.sample.time = 0.;
+            }
+            let timeline = ui.add(
+                egui::Slider::new(&mut self.sample.time, 0.0..=clip.duration.max(0.001))
+                    .suffix(" с")
+                    .fixed_decimals(2)
+                    .text("Время"),
+            );
+            if timeline.dragged() {
+                self.playing = false;
+            }
+            if !clip.layers.is_empty() {
+                ui.collapsing("Слои анимации FBX", |ui| {
+                    for (index, (active, name)) in self
+                        .sample
+                        .layers
+                        .iter_mut()
+                        .zip(clip.layers.iter())
+                        .enumerate()
+                    {
+                        ui.checkbox(
+                            active,
+                            if name.is_empty() {
+                                format!("Слой {}", index + 1)
+                            } else {
+                                name.clone()
+                            },
+                        );
+                    }
+                });
+            }
+        }
         if open && !self.clips.is_empty() && !self.busy && self.sent.as_ref() != Some(&self.sample)
         {
             if self.sender.try_send(self.sample.clone()).is_ok() {
@@ -252,5 +226,80 @@ impl Motion {
             }
         }
         open
+    }
+    pub fn attach(&mut self, project: &Project, id: u32) {
+        let Ok(part) = project.part(id) else { return };
+        let root = |mut group: u32| {
+            for _ in 0..32 {
+                let Some(parent) = project
+                    .groups
+                    .iter()
+                    .find(|entry| entry.id == group)
+                    .and_then(|entry| entry.parent)
+                else {
+                    break;
+                };
+                group = parent;
+            }
+            group
+        };
+        self.targets = if let Some(group) = part.group {
+            let group = root(group);
+            project
+                .parts
+                .iter()
+                .filter(|entry| {
+                    entry.source == part.source && entry.group.is_some_and(|id| root(id) == group)
+                })
+                .map(|entry| entry.id)
+                .collect()
+        } else {
+            vec![id]
+        };
+    }
+
+    pub fn take_fit(&mut self) -> bool {
+        std::mem::take(&mut self.frame_on_load)
+    }
+
+    pub fn display<'a>(&'a self, project: &'a Project) -> std::borrow::Cow<'a, Project> {
+        use std::borrow::Cow;
+        let Some(frame) = &self.project else {
+            return Cow::Borrowed(project);
+        };
+        if self.targets.is_empty() {
+            return Cow::Borrowed(frame);
+        }
+        let mut display = project.clone();
+        display.selection.retain(|id| !self.targets.contains(id));
+        let mut by_name = std::collections::HashMap::<_, std::collections::VecDeque<_>>::new();
+        for part in &frame.parts {
+            by_name
+                .entry(part.name.as_str())
+                .or_default()
+                .push_back(part);
+        }
+        for (index, id) in self.targets.iter().enumerate() {
+            let Ok(part) = display.get(*id) else { continue };
+            let pose = by_name
+                .get_mut(part.name.as_str())
+                .and_then(|parts| parts.pop_front())
+                .or_else(|| (frame.parts.len() == self.targets.len()).then(|| &frame.parts[index]));
+            if let Some(pose) = pose {
+                part.mesh = pose.mesh.clone();
+                if part.xf != crate::model::IDENTITY {
+                    std::sync::Arc::make_mut(&mut part.mesh).transform(&part.xf);
+                }
+            } else {
+                part.visible = false;
+            }
+        }
+        Cow::Owned(display)
+    }
+
+    pub fn fit_camera(&self, camera: &mut Camera, display: &Project) {
+        let mut focus = display.clone();
+        focus.selection = self.targets.clone();
+        camera.frame(&focus, !self.targets.is_empty());
     }
 }

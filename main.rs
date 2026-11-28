@@ -24,6 +24,7 @@ mod supports;
 mod surface;
 #[cfg(test)]
 mod tests;
+mod texture_edit;
 mod theme;
 mod tool_panel;
 mod worker;
@@ -228,6 +229,8 @@ struct App {
     dimensions: dimensions::Dimensions,
     market: marketplace::Market,
     motion: Option<motion::Motion>,
+    textures_visible: bool,
+    texture_edit: Option<texture_edit::Editor>,
     scanner: scanner::Scanner,
     cut: cut_tool::CutTool,
     live_edit: live_edit::LiveEdit,
@@ -305,6 +308,8 @@ impl App {
             dimensions,
             market: marketplace::Market::default(),
             motion: None,
+            textures_visible: true,
+            texture_edit: None,
             scanner: scanner::Scanner::default(),
             cut: cut_tool::CutTool::default(),
             live_edit: live_edit::LiveEdit::default(),
@@ -346,6 +351,7 @@ impl App {
         self.project.selection.first().copied()
     }
     fn replace(&mut self, p: Project) {
+        self.motion = None;
         self.live_edit.invalidate();
         self.extra_faces.clear();
         self.knife = None;
@@ -459,6 +465,8 @@ impl App {
         }
     }
     fn clear(&mut self) {
+        self.motion = None;
+        self.texture_edit = None;
         self.live_edit.invalidate();
         self.knife = None;
         self.parked_knife = None;
@@ -2729,8 +2737,26 @@ impl App {
             .color(palette.muted),
         );
         if let Some((path, textures)) = animated_source {
-            if ui.button("Просмотр анимации…").clicked() {
-                self.motion = Some(motion::Motion::open(path, textures, ui.ctx().clone()));
+            if ui
+                .add_enabled(enabled, egui::Button::new("Просмотр анимации…"))
+                .clicked()
+            {
+                let mut motion = motion::Motion::open(path, textures, ui.ctx().clone());
+                motion.attach(&self.project, id);
+                self.motion = Some(motion);
+            }
+        }
+        if let Some(texture) = self
+            .project
+            .part(id)
+            .ok()
+            .and_then(|part| part.render_texture())
+        {
+            if ui
+                .add_enabled(enabled, egui::Button::new("Просмотр и правка текстуры…"))
+                .clicked()
+            {
+                self.texture_edit = Some(texture_edit::Editor::new(id, texture.clone()));
             }
         }
         ui.add_enabled_ui(enabled && !locked, |ui| self.position_fields(ui, id, pos));
@@ -3041,6 +3067,9 @@ impl App {
     }
     /// Плавающая панель над сценой: поворот, отражение и частые действия одним щелчком.
     fn viewport(&mut self, ui: &mut egui::Ui, palette: Theme, enabled: bool) {
+        if self.motion.is_some() && self.animation_viewport(ui, palette) {
+            return;
+        }
         egui::Frame::none()
             .fill(palette.main)
             .inner_margin(egui::Margin::symmetric(12., 7.))
@@ -3130,6 +3159,7 @@ impl App {
                                 .unwrap_or(&self.project),
                         );
                     }
+                    self.texture_toggle(ui);
                 });
             });
         let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
@@ -3728,6 +3758,75 @@ impl App {
             });
         }
     }
+
+    fn texture_toggle(&mut self, ui: &mut egui::Ui) {
+        if ui
+            .button(if self.textures_visible {
+                "Скрыть текстуры"
+            } else {
+                "Показать текстуры"
+            })
+            .on_hover_text("Показать или скрыть текстуры на сцене")
+            .clicked()
+        {
+            self.textures_visible = !self.textures_visible;
+            if let Some(renderer) = &self.renderer {
+                renderer.set_textures_visible(self.textures_visible);
+            }
+        }
+    }
+
+    fn animation_viewport(&mut self, ui: &mut egui::Ui, palette: Theme) -> bool {
+        let mut open = true;
+        egui::TopBottomPanel::bottom("animation-timeline")
+            .frame(egui::Frame::none().fill(palette.main).inner_margin(10.))
+            .show_inside(ui, |ui| {
+                open = self.motion.as_mut().unwrap().controls(ui);
+            });
+        if !open {
+            self.motion = None;
+            return false;
+        }
+        let mut fit = false;
+        ui.horizontal(|ui| {
+            self.texture_toggle(ui);
+            fit = ui.button("Вписать").clicked();
+        });
+        let motion = self.motion.as_mut().unwrap();
+        fit |= motion.take_fit();
+        let display = motion.display(&self.project);
+        if fit {
+            motion.fit_camera(&mut self.camera, &display);
+        }
+        let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::drag());
+        self.viewport_rect = Some(response.rect);
+        let movement = ui.input(|input| input.pointer.delta());
+        let hand = ui.input(|input| input.key_down(egui::Key::Space));
+        if response.dragged_by(egui::PointerButton::Secondary)
+            || response.dragged_by(egui::PointerButton::Middle)
+            || hand && response.dragged_by(egui::PointerButton::Primary)
+        {
+            self.camera.pan(response.rect, movement);
+        } else if response.dragged_by(egui::PointerButton::Primary) {
+            self.camera.orbit(movement, self.settings.invert_orbit_y);
+        }
+        if response.hovered() {
+            let scroll = ui.input(|input| input.smooth_scroll_delta.y);
+            self.camera.distance = (self.camera.distance * (-scroll * 0.002).exp()).clamp(0.1, 1e8);
+        }
+        scene::draw(
+            &painter,
+            response.rect,
+            &display,
+            palette,
+            &self.camera,
+            None,
+            None,
+            self.renderer.as_ref(),
+            None,
+        );
+        true
+    }
     fn operation_panels(&mut self, ctx: &egui::Context, palette: Theme, enabled: bool) {
         let previous = [
             self.settings.cut_panel,
@@ -4006,85 +4105,97 @@ impl App {
                 self.tool_windows.push(tool);
             }
         }
-        if let Some((path, mut scale, mut center, mut textures)) = self.import.take() {
-            let mut open = true;
-            let mut go = false;
-            let has_units = import::has_units(&path);
-            egui::Window::new("Импорт модели")
-                .open(&mut open)
-                .collapsible(false)
-                .anchor(Align2::CENTER_CENTER, [0., 0.])
-                .show(ctx, |ui| {
-                    ui.label(path.display().to_string());
-                    if has_units {
-                        ui.label("Единицы и расположение берутся из формата модели.");
-                    } else {
-                        ui.label("В формате нет единиц. Укажите единицы исходного файла.");
-                        ui.horizontal(|ui| {
-                            for (label, value) in
-                                [("мм", 1.), ("см", 10.), ("дюймы", 25.4), ("м", 1000.)]
-                            {
-                                ui.selectable_value(&mut scale, value, label);
-                            }
-                        });
-                    }
-                    ui.checkbox(&mut center, "Центрировать по X/Y и поставить на сетку");
-                    if matches!(
-                        import::extension(&path).as_str(),
-                        "obj" | "glb" | "gltf" | "fbx" | "usd" | "usdz" | "usda" | "usdc" | "zip"
-                    ) {
-                        ui.label("Внешние текстуры");
-                        ui.horizontal_wrapped(|ui| {
-                            if ui.button("Папка текстур…").clicked() {
-                                if let Some(directory) = rfd::FileDialog::new().pick_folder() {
-                                    textures.directory = Some(directory);
-                                }
-                            }
-                            if ui.button("Файлы текстур…").clicked() {
-                                if let Some(files) = rfd::FileDialog::new()
-                                    .add_filter("Текстуры", &["png", "jpeg", "jpg"])
-                                    .pick_files()
+        if self.motion.is_none() {
+            if let Some((path, mut scale, mut center, mut textures)) = self.import.take() {
+                let mut open = true;
+                let mut go = false;
+                let has_units = import::has_units(&path);
+                egui::Window::new("Импорт модели")
+                    .open(&mut open)
+                    .collapsible(false)
+                    .anchor(Align2::CENTER_CENTER, [0., 0.])
+                    .show(ctx, |ui| {
+                        ui.label(path.display().to_string());
+                        if has_units {
+                            ui.label("Единицы и расположение берутся из формата модели.");
+                        } else {
+                            ui.label("В формате нет единиц. Укажите единицы исходного файла.");
+                            ui.horizontal(|ui| {
+                                for (label, value) in
+                                    [("мм", 1.), ("см", 10.), ("дюймы", 25.4), ("м", 1000.)]
                                 {
-                                    textures.files = files;
+                                    ui.selectable_value(&mut scale, value, label);
                                 }
-                            }
-                            if !textures.is_empty() && ui.button("Сбросить").clicked() {
-                                textures = import::TextureSources::default();
-                            }
-                        });
-                        if let Some(directory) = &textures.directory {
-                            ui.add(egui::Label::new(directory.display().to_string()).truncate())
+                            });
+                        }
+                        ui.checkbox(&mut center, "Центрировать по X/Y и поставить на сетку");
+                        if matches!(
+                            import::extension(&path).as_str(),
+                            "obj"
+                                | "glb"
+                                | "gltf"
+                                | "fbx"
+                                | "usd"
+                                | "usdz"
+                                | "usda"
+                                | "usdc"
+                                | "zip"
+                        ) {
+                            ui.label("Внешние текстуры");
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.button("Папка текстур…").clicked() {
+                                    if let Some(directory) = rfd::FileDialog::new().pick_folder() {
+                                        textures.directory = Some(directory);
+                                    }
+                                }
+                                if ui.button("Файлы текстур…").clicked() {
+                                    if let Some(files) = rfd::FileDialog::new()
+                                        .add_filter("Текстуры", &["png", "jpeg", "jpg"])
+                                        .pick_files()
+                                    {
+                                        textures.files = files;
+                                    }
+                                }
+                                if !textures.is_empty() && ui.button("Сбросить").clicked() {
+                                    textures = import::TextureSources::default();
+                                }
+                            });
+                            if let Some(directory) = &textures.directory {
+                                ui.add(
+                                    egui::Label::new(directory.display().to_string()).truncate(),
+                                )
                                 .on_hover_text(directory.display().to_string());
+                            }
+                            if !textures.files.is_empty() {
+                                ui.weak(format!("Выбрано файлов: {}", textures.files.len()));
+                            }
                         }
-                        if !textures.files.is_empty() {
-                            ui.weak(format!("Выбрано файлов: {}", textures.files.len()));
+                        if ui.button("Импортировать").clicked() {
+                            go = true;
                         }
-                    }
-                    if ui.button("Импортировать").clicked() {
-                        go = true;
-                    }
-                    if import::can_animate(&path) && ui.button("Просмотр анимации…").clicked()
-                    {
-                        self.motion = Some(motion::Motion::open(
-                            path.clone(),
-                            textures.clone(),
-                            ctx.clone(),
-                        ));
-                    }
-                });
-            if go {
-                self.start(
-                    Job::Import {
-                        project: self.project.clone(),
-                        path,
-                        scale,
-                        center,
-                        textures,
-                    },
-                    JobMode::Edit,
-                );
-            } else if open {
-                self.import = Some((path, scale, center, textures));
+                        if import::can_animate(&path) && ui.button("Просмотр анимации…").clicked()
+                        {
+                            self.motion = Some(motion::Motion::open(
+                                path.clone(),
+                                textures.clone(),
+                                ctx.clone(),
+                            ));
+                        }
+                    });
+                if go {
+                    self.start(
+                        Job::Import {
+                            project: self.project.clone(),
+                            path,
+                            scale,
+                            center,
+                            textures,
+                        },
+                        JobMode::Edit,
+                    );
+                } else if open {
+                    self.import = Some((path, scale, center, textures));
+                }
             }
         }
         if let Some((call, notes)) = self.export.take() {
@@ -4291,7 +4402,8 @@ impl eframe::App for App {
             && !self.recovery
             && self.decision.is_none()
             && self.import.is_none()
-            && self.export.is_none();
+            && self.export.is_none()
+            && self.motion.is_none();
         if ctx.input(|i| i.viewport().close_requested())
             && !self.allow_close
             && (self.dirty || self.after_save.is_some())
@@ -4304,7 +4416,9 @@ impl eframe::App for App {
         if self.allow_close {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.motion.is_some() {
+            self.motion = None;
+        } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.live_edit.invalidate();
             self.knife = None;
             self.tool_windows.clear();
@@ -4515,9 +4629,22 @@ impl eframe::App for App {
                 JobMode::Edit,
             );
         }
-        if let Some(motion) = &mut self.motion {
-            if !motion.show(ctx, palette, self.renderer.as_ref()) {
-                self.motion = None;
+        if let Some(mut editor) = self.texture_edit.take() {
+            let (open, texture) = editor.show(ctx);
+            if let Some(texture) = texture {
+                let mut project = self.project.clone();
+                if let Ok(part) = project.get(editor.id) {
+                    if part
+                        .render_texture()
+                        .is_some_and(|old| std::sync::Arc::ptr_eq(old, &editor.original))
+                    {
+                        part.texture = Some(texture);
+                        self.replace(project);
+                        self.set_status("Текстура обновлена");
+                    }
+                }
+            } else if open {
+                self.texture_edit = Some(editor);
             }
         }
         let calls = if enabled
