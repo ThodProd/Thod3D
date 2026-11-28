@@ -1316,6 +1316,9 @@ impl App {
         } else {
             "Вырез"
         });
+        if self.cut.placement.is_none() {
+            ui.label("Выберите грань детали.");
+        }
         ui.add_enabled_ui(enabled, |ui| {
             ui.horizontal_wrapped(|ui| {
                 for shape in [
@@ -1592,39 +1595,10 @@ impl App {
                         place.point = patch.center;
                     }
                 }
-            } else {
-                ui.label("Щёлкните по поверхности разблокированной детали.");
             }
             self.cut.placement = placement;
-            let can_apply = part.is_some()
-                && placement.is_some()
-                && self.cut.sketch != Sketch::Draw
-                && self.cut.profile().is_ok();
-            ui.checkbox(&mut self.live_edit.visible, "Живой предпросмотр");
-            ui.horizontal_wrapped(|ui| {
-                let apply = ui
-                    .add_enabled(can_apply, chrome::primary("Применить", palette))
-                    .clicked();
-                let enter = !ui.ctx().wants_keyboard_input()
-                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if apply || can_apply && enter {
-                    self.live_edit.commit = true;
-                    ui.ctx().request_repaint();
-                }
-                if ui.button("↺").on_hover_text("Сбросить параметры").clicked() {
-                    self.cut.reset_parameters();
-                }
-                if ui.button("Отменить").clicked() {
-                    self.hole_mode = false;
-                    self.cut.placement = None;
-                    self.live_edit.invalidate();
-                }
-            });
-            if self.live_edit.calculating() {
-                ui.spinner().on_hover_text("Пересчёт сетки");
-            }
-            if let Some(err) = &self.live_edit.error {
-                ui.colored_label(ui.visuals().error_fg_color, err);
+            if ui.small_button("Сбросить параметры").clicked() {
+                self.cut.reset_parameters();
             }
         });
     }
@@ -1859,27 +1833,58 @@ impl App {
                     });
                 }
             }
-            ui.checkbox(&mut self.live_edit.visible, "Живой предпросмотр");
         });
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(enabled, chrome::primary("Применить", palette))
-                .clicked()
-            {
-                self.live_edit.commit = true;
-                ui.ctx().request_repaint();
-            }
-            if ui.button("Отменить").clicked() {
-                self.live_edit.invalidate();
-                self.knife = None;
+    }
+
+    fn operation_footer(&mut self, ui: &mut egui::Ui, palette: Theme, enabled: bool) {
+        let cut_ready = self.hole_mode
+            && self.cut.placement.is_some()
+            && self.cut.sketch != cut_tool::Sketch::Draw
+            && self.cut.profile().is_ok()
+            && self
+                .project
+                .face
+                .and_then(|face| self.project.part(face.id).ok())
+                .is_some_and(|part| part.visible && !part.locked);
+        let knife_ready = self
+            .knife
+            .as_ref()
+            .and_then(|knife| self.project.part(knife.face.id).ok())
+            .is_some_and(|part| part.visible && !part.locked);
+        ui.add_enabled_ui(enabled, |ui| {
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.live_edit.visible, "Живой предпросмотр");
+                if self.live_edit.calculating() {
+                    ui.spinner().on_hover_text("Пересчёт сетки");
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                let ready = cut_ready || knife_ready;
+                let apply = ui
+                    .add_enabled(ready, chrome::primary("Применить", palette))
+                    .clicked();
+                let enter = !ui.ctx().wants_keyboard_input()
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if apply || ready && enter {
+                    self.live_edit.error = None;
+                    self.live_edit.commit = true;
+                    ui.ctx().request_repaint();
+                }
+                if ui.button("Отменить").clicked() {
+                    self.knife = None;
+                    self.hole_mode = false;
+                    self.cut.placement = None;
+                    self.live_edit.invalidate();
+                }
+            });
+            if let Some(err) = &self.live_edit.error {
+                ui.add(
+                    egui::Label::new(RichText::new(err).color(ui.visuals().error_fg_color))
+                        .truncate(),
+                )
+                .on_hover_text(err);
             }
         });
-        if self.live_edit.calculating() {
-            ui.spinner().on_hover_text("Вычисляю разрез");
-        }
-        if let Some(err) = &self.live_edit.error {
-            ui.colored_label(ui.visuals().error_fg_color, err);
-        }
     }
 
     fn show_properties(&mut self, ui: &mut egui::Ui, palette: Theme, enabled: bool) {
@@ -2045,7 +2050,7 @@ impl App {
                             let partial = target.with_extension("gguf.part");
                             let downloaded = partial.metadata().map_or(0, |meta| meta.len());
                             let active = ready == Some(target.as_path());
-                            ui.label(if active { "✓" } else { "" });
+                            model_active_marker(ui, active);
                             ui.label(spec.name).on_hover_text(spec.use_case);
                             ui.label(format!("{:.2} ГБ", spec.bytes as f64 / 1e9));
                             let status = if installed.is_some() {
@@ -2108,7 +2113,7 @@ impl App {
                             if self.models_installed_only && metadata.is_none() {
                                 continue;
                             }
-                            ui.label(if active { "✓" } else { "" });
+                            model_active_marker(ui, active);
                             ui.label(name.as_ref())
                                 .on_hover_text(path.display().to_string());
                             ui.label(metadata.as_ref().map_or("—".into(), |info| {
@@ -2305,10 +2310,22 @@ impl App {
                                 |model| model.spec().name.into(),
                             )
                     });
-                    if ui
-                        .add(egui::Button::new(format!("AI-модель: {model} ▾")).truncate())
-                        .clicked()
-                    {
+                    let button = ui
+                        .scope(|ui| {
+                            ui.spacing_mut().button_padding.x += 10.;
+                            ui.add(egui::Button::new(format!("AI-модель: {model}")).truncate())
+                        })
+                        .inner;
+                    let caret = button.rect.right_center() - egui::vec2(8., 0.);
+                    ui.painter().add(egui::Shape::line(
+                        vec![
+                            caret + egui::vec2(-3., -1.5),
+                            caret + egui::vec2(0., 1.5),
+                            caret + egui::vec2(3., -1.5),
+                        ],
+                        egui::Stroke::new(1.3_f32, palette.text),
+                    ));
+                    if button.clicked() {
                         self.show_models = true;
                     }
                     let view = if self.camera.ortho {
@@ -3283,13 +3300,25 @@ impl eframe::App for App {
                 .resizable(true)
                 .frame(egui::Frame::none().fill(palette.panel).inner_margin(12.))
                 .show(ctx, |ui| {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        if self.knife.is_some() {
-                            self.knife_panel(ui, palette, enabled);
-                        } else {
-                            self.hole_panel(ui, palette, enabled);
-                        }
-                    });
+                    egui::TopBottomPanel::bottom("operation-footer")
+                        .frame(
+                            egui::Frame::none()
+                                .fill(palette.panel)
+                                .inner_margin(egui::Margin::symmetric(0., 6.)),
+                        )
+                        .show_inside(ui, |ui| {
+                            ui.separator();
+                            self.operation_footer(ui, palette, enabled);
+                        });
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if self.knife.is_some() {
+                                self.knife_panel(ui, palette, enabled);
+                            } else if self.hole_mode {
+                                self.hole_panel(ui, palette, enabled);
+                            }
+                        });
                 });
         }
         if !self.welcome && if narrow { self.narrow_tree } else { self.tree } {
@@ -3483,6 +3512,24 @@ fn format_cut_depth(depth: cut_tool::Depth) -> &'static str {
         Next => "До следующей поверхности",
         Opposite => "До дальней поверхности",
         Center => "От центра детали",
+    }
+}
+
+fn model_active_marker(ui: &mut egui::Ui, active: bool) {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(16., 18.), egui::Sense::hover());
+    if active {
+        let center = rect.center();
+        ui.painter().add(egui::Shape::line(
+            [
+                egui::vec2(-5., 0.),
+                egui::vec2(-1.5, 3.5),
+                egui::vec2(5., -4.),
+            ]
+            .map(|offset| center + offset)
+            .to_vec(),
+            egui::Stroke::new(1.8_f32, ui.visuals().selection.stroke.color),
+        ));
+        response.on_hover_text("Активная модель");
     }
 }
 

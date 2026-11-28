@@ -196,14 +196,14 @@ pub fn profile_diagram(
     units: crate::commands::Units,
 ) {
     use egui::{Align2, FontId};
-    let (rect, _) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 118.), egui::Sense::hover());
-    let pen = ui.painter_at(rect);
-    pen.rect_filled(rect, 8., palette.field);
     let Ok(cut) = tool.profile() else { return };
     let Ok(profile) = cut.profile.contour() else {
         return;
     };
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 118.), egui::Sense::hover());
+    let pen = ui.painter_at(rect);
+    pen.rect_filled(rect, 8., palette.field);
     let mut min = [f64::INFINITY; 2];
     let mut max = [f64::NEG_INFINITY; 2];
     for p in &profile {

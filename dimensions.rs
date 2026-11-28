@@ -47,7 +47,7 @@ impl Dimensions {
     pub fn controls(&mut self, ui: &mut egui::Ui) {
         ui.toggle_value(&mut self.enabled, "Показать размеры");
         ui.add_enabled_ui(self.enabled, |ui| {
-            ui.menu_button("▾", |ui| {
+            ui.menu_button("…", |ui| {
                 for (mode, title) in [
                     (Mode::Visible, "Все видимые"),
                     (Mode::Object, "Выбранная деталь"),
@@ -228,8 +228,10 @@ impl Labels<'_> {
         }
         let span = sub(b, a);
         let value = dot(span, span).sqrt() / self.units.mm();
+        let value = format!("{value:.3}");
+        let value = value.trim_end_matches('0').trim_end_matches('.');
         let galley = self.painter.layout_no_wrap(
-            format!("{prefix}{value:.3} {}", self.units.label()),
+            format!("{prefix}{value} {}", self.units.label()),
             FontId::proportional(self.font),
             self.theme.text,
         );
@@ -280,13 +282,16 @@ impl Labels<'_> {
             {
                 continue;
             }
-            let ink = Stroke::new(1_f32, self.theme.accent);
+            let ink = Stroke::new(1_f32, self.theme.text);
             let ext = Stroke::new(0.7_f32, self.theme.muted);
             self.painter
                 .line_segment([pa, start + side * sign * 3.], ext);
             self.painter.line_segment([pb, end + side * sign * 3.], ext);
-            self.painter.arrow(center, start - center, ink);
-            self.painter.arrow(center, end - center, ink);
+            self.painter.line_segment([start, end], ink);
+            let tick = (side + (end - start).normalized()) * 2.8;
+            for p in [start, end] {
+                self.painter.line_segment([p - tick, p + tick], ink);
+            }
             self.painter.rect_filled(label, 3., self.theme.main);
             self.painter.galley(
                 Align2::CENTER_CENTER
