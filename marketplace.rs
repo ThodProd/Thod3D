@@ -3,6 +3,7 @@ use eframe::egui::{self, Sense};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    collections::{HashMap, HashSet},
     fs,
     io::{Cursor, Read, Write},
     path::{Path, PathBuf},
@@ -12,9 +13,15 @@ use std::{
 
 use crate::{commands::Project, scene::Camera, theme::Theme};
 
+mod sources;
+use sources::{Choice, Filters, Search, Source, LICENSES};
+#[cfg(windows)]
+mod browser;
+
 const API: &str = "https://commons.wikimedia.org/w/api.php";
 const AGENT: &str = "Thod3D (https://github.com/ThodProd/Thod3D)";
 const MAX_FILE: u64 = 80 * 1024 * 1024;
+const MARKET_TITLE: &str = "Маркет моделей · Thod3D";
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Credit {
@@ -25,7 +32,7 @@ pub struct Credit {
 impl Credit {
     pub fn author_caption(&self) -> String {
         let mut name: String = self.author.chars().take(44).collect();
-        if name.len() < self.author.len() {
+        if self.author.chars().count() > 44 {
             name.push('…');
         }
         name
@@ -41,11 +48,19 @@ pub struct Entry {
     bytes: u64,
     revision: String,
     pub credit: Credit,
+    faces: Option<u64>,
+    downloadable: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Continuation {
+    Commons(String, u64),
+    Sketchfab(String),
 }
 
 struct Page {
     entries: Vec<Entry>,
-    next: Option<(String, u64)>,
+    next: Option<Continuation>,
 }
 
 fn agent(seconds: u64) -> ureq::Agent {
@@ -132,6 +147,8 @@ fn parse_page(response: &Value) -> Page {
                     .filter(|url| thumbnail_url(url))
                     .map(str::to_owned),
                 bytes,
+                faces: None,
+                downloadable: bytes <= MAX_FILE,
                 revision: revision.into(),
                 credit: Credit {
                     source: source.into(),
@@ -144,11 +161,11 @@ fn parse_page(response: &Value) -> Page {
     let next = response["continue"]["continue"]
         .as_str()
         .zip(response["continue"]["gsroffset"].as_u64())
-        .map(|(token, offset)| (token.to_owned(), offset));
+        .map(|(token, offset)| Continuation::Commons(token.to_owned(), offset));
     Page { entries, next }
 }
 
-fn search(query: &str, next: Option<(String, u64)>) -> Result<Page> {
+fn search_commons(search: &Search, next: Option<Continuation>) -> Result<Page> {
     let agent = agent(18);
     let mut request = agent
         .get(API)
@@ -159,14 +176,15 @@ fn search(query: &str, next: Option<(String, u64)>) -> Result<Page> {
             ("formatversion", "2"),
             ("generator", "search"),
             ("gsrnamespace", "6"),
-            ("gsrlimit", "12"),
+            ("gsrlimit", "24"),
             ("prop", "imageinfo"),
             ("iiprop", "url|size|sha1|extmetadata"),
             ("iiurlwidth", "220"),
             ("iiextmetadatafilter", "LicenseShortName|Artist"),
         ])
-        .query("gsrsearch", format!("{} filetype:3d", query.trim()));
-    if let Some((token, offset)) = next {
+        .query("gsrsearch", search.commons_terms())
+        .query("gsrsort", search.sort.key);
+    if let Some(Continuation::Commons(token, offset)) = next {
         request = request
             .query("continue", token)
             .query("gsroffset", offset.to_string());
@@ -184,8 +202,7 @@ fn search(query: &str, next: Option<(String, u64)>) -> Result<Page> {
     Ok(parse_page(&value))
 }
 
-fn thumbnail(entry: &Entry, agent: &ureq::Agent) -> Option<egui::ColorImage> {
-    let url = entry.thumbnail.as_deref()?;
+fn thumbnail(url: &str, agent: &ureq::Agent) -> Option<egui::ColorImage> {
     let mut response = agent.get(url).header("User-Agent", AGENT).call().ok()?;
     let mut data = Vec::new();
     response
@@ -194,13 +211,15 @@ fn thumbnail(entry: &Entry, agent: &ureq::Agent) -> Option<egui::ColorImage> {
         .take(2 * 1024 * 1024)
         .read_to_end(&mut data)
         .ok()?;
-    let mut image = image::ImageReader::with_format(Cursor::new(data), image::ImageFormat::Png);
+    let mut image = image::ImageReader::new(Cursor::new(data))
+        .with_guessed_format()
+        .ok()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(1200);
     limits.max_image_height = Some(1200);
     limits.max_alloc = Some(8 * 1024 * 1024);
     image.limits(limits);
-    let decoded = image.decode().ok()?.into_rgba8();
+    let decoded = image.decode().ok()?.thumbnail(256, 256).into_rgba8();
     Some(egui::ColorImage::from_rgba_unmultiplied(
         [decoded.width() as usize, decoded.height() as usize],
         &decoded,
@@ -247,108 +266,157 @@ pub fn prepare(item: &Entry, scale: f32, progress: &Path) -> Result<(Project, Pa
     Ok((project, path))
 }
 
-enum Update {
-    Results(Page),
-    Image(u64, egui::ColorImage),
-    Error(String),
-}
-
-struct Card {
-    entry: Entry,
-    image: Option<egui::TextureHandle>,
-}
-
 pub enum Action {
     Preview(Entry, f32),
+    Import,
+    #[cfg(windows)]
+    ImportPath(PathBuf),
     Add,
+}
+
+enum CardAction {
+    Preview,
+    Website,
+}
+
+struct ImageJob {
+    url: String,
+    result: Receiver<Option<egui::ColorImage>>,
 }
 
 #[derive(Default)]
 pub struct Market {
     pub open: bool,
+    source: Source,
     query: String,
-    submitted: Option<String>,
-    results: Vec<Card>,
-    offset: Option<(String, u64)>,
-    pending: Option<Receiver<Update>>,
+    filters: Filters,
+    sort: Option<Choice>,
+    submitted: Option<Search>,
+    results: Vec<Entry>,
+    seen: HashSet<u64>,
+    cursors: HashSet<Continuation>,
+    next: Option<Continuation>,
+    pending: Option<Receiver<Result<Page>>>,
+    error: Option<String>,
     status: String,
+    scroll_version: u64,
+    images: HashMap<usize, egui::TextureHandle>,
+    missing_images: HashSet<usize>,
+    image_jobs: Vec<ImageJob>,
     pub model: Option<(Project, PathBuf)>,
     camera: Camera,
     units: usize,
+    #[cfg(windows)]
+    browser: browser::Browser,
 }
 
 impl Market {
-    fn request(&mut self, ctx: &egui::Context, append: bool) {
-        if !append {
-            self.results.clear();
-            self.offset = None;
-            self.submitted = Some(self.query.trim().chars().take(120).collect());
-            self.model = None;
-        }
-        let query = self.submitted.clone().unwrap_or_default();
-        let next = if append { self.offset.take() } else { None };
+    fn reset(&mut self, ctx: &egui::Context) {
+        self.submitted = self.source.sorts().first().map(|default| Search {
+            source: self.source,
+            text: self.query.trim().to_owned(),
+            sort: self.sort.unwrap_or(*default),
+            filters: self.filters.clone(),
+        });
+        self.results.clear();
+        self.seen.clear();
+        self.cursors.clear();
+        self.images.clear();
+        self.missing_images.clear();
+        self.pending = None;
+        self.next = None;
+        self.error = None;
+        self.status.clear();
+        self.scroll_version = self.scroll_version.wrapping_add(1);
+        self.request(ctx);
+    }
+
+    fn request(&mut self, ctx: &egui::Context) {
+        let Some(search) = self.submitted.clone() else {
+            return;
+        };
+        let next = self.next.clone();
         let (sender, receiver) = mpsc::channel();
         self.pending = Some(receiver);
-        self.status = "Поиск моделей…".into();
+        self.error = None;
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            match search(&query, next) {
-                Ok(page) => {
-                    let images = page.entries.clone();
-                    if sender.send(Update::Results(page)).is_err() {
-                        return;
-                    }
-                    ctx.request_repaint();
-                    let agent = agent(6);
-                    for item in images {
-                        if let Some(image) = thumbnail(&item, &agent) {
-                            if sender.send(Update::Image(item.id, image)).is_err() {
-                                return;
-                            }
-                            ctx.request_repaint();
-                        }
-                    }
-                }
-                Err(err) => {
-                    let _ = sender.send(Update::Error(format!("{err:#}")));
-                }
-            }
+            let _ = sender.send(search.page(next));
             ctx.request_repaint();
         });
     }
 
-    fn poll(&mut self, ctx: &egui::Context) {
-        while let Some(receiver) = &self.pending {
-            match receiver.try_recv() {
-                Ok(Update::Results(page)) => {
-                    self.offset = page.next;
-                    self.results.extend(
-                        page.entries
-                            .into_iter()
-                            .map(|entry| Card { entry, image: None }),
-                    );
-                    self.status = if self.results.is_empty() {
-                        "Модели не найдены. Попробуйте другое название.".into()
-                    } else {
-                        String::new()
-                    };
-                }
-                Ok(Update::Image(id, image)) => {
-                    if let Some(card) = self.results.iter_mut().find(|card| card.entry.id == id) {
-                        card.image = Some(ctx.load_texture(
-                            format!("commons-{id}"),
-                            image,
-                            egui::TextureOptions::LINEAR,
-                        ));
-                    }
-                }
-                Ok(Update::Error(message)) => self.status = message,
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    self.pending = None;
-                    break;
-                }
+    fn poll(&mut self) {
+        let Some(receiver) = &self.pending else {
+            return;
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("Поиск прервался")),
+        };
+        self.pending = None;
+        match result {
+            Ok(page) => {
+                self.next = page
+                    .next
+                    .filter(|cursor| self.cursors.insert(cursor.clone()));
+                self.results.extend(
+                    page.entries
+                        .into_iter()
+                        .filter(|entry| self.seen.insert(entry.id)),
+                );
             }
+            Err(error) => self.error = Some(format!("{error:#}")),
+        }
+    }
+
+    fn load_images(&mut self, ctx: &egui::Context, visible: std::ops::Range<usize>) {
+        let nearby = visible.start.saturating_sub(18)..(visible.end + 18).min(self.results.len());
+        self.images.retain(|row, _| nearby.contains(row));
+        self.image_jobs.retain(|job| {
+            let image = match job.result.try_recv() {
+                Ok(image) => image,
+                Err(TryRecvError::Empty) => return true,
+                Err(TryRecvError::Disconnected) => None,
+            };
+            let rows = nearby
+                .clone()
+                .filter(|&row| self.results[row].thumbnail.as_ref() == Some(&job.url));
+            if let Some(image) = image {
+                let texture = ctx.load_texture(&job.url, image, egui::TextureOptions::LINEAR);
+                for row in rows {
+                    self.images.insert(row, texture.clone());
+                }
+            } else {
+                self.missing_images.extend(rows);
+            }
+            false
+        });
+        for row in visible.start..(visible.end + 3).min(self.results.len()) {
+            if self.image_jobs.len() >= 4 {
+                break;
+            }
+            if self.images.contains_key(&row) || self.missing_images.contains(&row) {
+                continue;
+            }
+            let Some(url) = self.results[row].thumbnail.as_ref() else {
+                continue;
+            };
+            if self.image_jobs.iter().any(|job| &job.url == url) {
+                continue;
+            }
+            let (sender, result) = mpsc::channel();
+            self.image_jobs.push(ImageJob {
+                url: url.clone(),
+                result,
+            });
+            let url = url.clone();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let _ = sender.send(thumbnail(&url, &agent(10)));
+                ctx.request_repaint();
+            });
         }
     }
 
@@ -359,6 +427,291 @@ impl Market {
         self.model = Some((project, path));
     }
 
+    fn browse(&mut self, ui: &mut egui::Ui, theme: Theme, ready: bool) -> Option<Action> {
+        let before = self.source;
+        let mut import = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Источник");
+            egui::ComboBox::from_id_salt("market-source")
+                .selected_text(self.source.name())
+                .width(210.)
+                .height((ui.ctx().screen_rect().height() - 160.).clamp(240., 580.))
+                .show_ui(ui, |ui| {
+                    ui.weak("Прямое скачивание в Thod3D");
+                    ui.selectable_value(&mut self.source, Source::Commons, Source::Commons.name());
+                    ui.separator();
+                    ui.weak("Карточки из API · скачивание на сайте");
+                    ui.selectable_value(
+                        &mut self.source,
+                        Source::Sketchfab,
+                        Source::Sketchfab.name(),
+                    );
+                    ui.separator();
+                    ui.weak("Поиск на сайте");
+                    for source in Source::websites() {
+                        ui.selectable_value(&mut self.source, source, source.name());
+                    }
+                });
+            if self.source != Source::Commons
+                && ui
+                    .add_enabled(ready, egui::Button::new("Импортировать файл…"))
+                    .on_hover_text("Добавить скачанный STL, OBJ или 3MF в текущий проект")
+                    .clicked()
+            {
+                import = true;
+            }
+        });
+        if import {
+            return Some(Action::Import);
+        }
+        let source_changed = before != self.source;
+        if source_changed {
+            self.sort = None;
+            self.filters = Filters::default();
+            #[cfg(windows)]
+            self.browser.hide();
+        }
+        let external = self.source.is_website();
+        let mut submit = false;
+        ui.horizontal(|ui| {
+            let search = ui.add(
+                egui::TextEdit::singleline(&mut self.query)
+                    .desired_width(
+                        (ui.available_width() - if external { 145. } else { 82. }).max(96.),
+                    )
+                    .char_limit(180)
+                    .hint_text("Название модели на любом языке"),
+            );
+            submit = ui
+                .add(crate::chrome::primary(
+                    if external && self.query.trim().is_empty() {
+                        "Открыть сайт ↗"
+                    } else if external {
+                        "Найти на сайте ↗"
+                    } else {
+                        "Найти"
+                    },
+                    theme,
+                ))
+                .clicked()
+                || search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        });
+        if external {
+            if source_changed {
+                self.reset(ui.ctx());
+            }
+            if submit {
+                if let Some(url) = self.source.web_search(self.query.trim()) {
+                    self.open_site(ui.ctx(), url);
+                }
+            }
+            #[cfg(windows)]
+            if self.browser.active() {
+                return self.browser.show(ui, ready);
+            }
+            ui.separator();
+            ui.label("Результаты, фильтры и скачивание на оригинальном сайте.");
+            return None;
+        }
+
+        #[cfg(windows)]
+        if self.browser.active() {
+            if ui.button("← К результатам API").clicked() {
+                self.browser.hide();
+            } else {
+                return self.browser.show(ui, ready);
+            }
+        }
+        let old_filters = self.filters.clone();
+        let old_sort = self.sort;
+        ui.horizontal_wrapped(|ui| {
+            let sorts = self.source.sorts();
+            let mut sort = self.sort.unwrap_or(sorts[0]);
+            select_choice(ui, "market-sort", None, &mut sort, sorts);
+            self.sort = (sort != sorts[0]).then_some(sort);
+            select_choice(
+                ui,
+                "market-category",
+                Some(if self.source == Source::Commons {
+                    "Любая тема"
+                } else {
+                    "Все категории"
+                }),
+                &mut self.filters.category,
+                self.source.categories(),
+            );
+            if self.source == Source::Commons {
+                ui.weak("STL");
+            }
+        });
+        egui::CollapsingHeader::new("Фильтры поиска")
+            .id_salt("market-filters")
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    select_choice(
+                        ui,
+                        "market-license",
+                        Some("Любая лицензия"),
+                        &mut self.filters.license,
+                        LICENSES,
+                    );
+                    if self.source == Source::Commons {
+                        egui::ComboBox::from_id_salt("market-size")
+                            .selected_text(if self.filters.limit == 0 {
+                                "Любой размер".to_owned()
+                            } else {
+                                format!("До {} МиБ", self.filters.limit)
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.filters.limit, 0, "Любой размер");
+                                for limit in [1, 5, 10, 25, 50, 80] {
+                                    ui.selectable_value(
+                                        &mut self.filters.limit,
+                                        limit,
+                                        format!("До {limit} МиБ"),
+                                    );
+                                }
+                            });
+                    } else {
+                        egui::ComboBox::from_id_salt("market-faces")
+                            .selected_text(if self.filters.max_faces == 0 {
+                                "Любое число полигонов".to_owned()
+                            } else {
+                                format!("До {} полигонов", self.filters.max_faces)
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.filters.max_faces,
+                                    0,
+                                    "Любое число полигонов",
+                                );
+                                for limit in [1_000, 10_000, 50_000, 100_000, 500_000] {
+                                    ui.selectable_value(
+                                        &mut self.filters.max_faces,
+                                        limit,
+                                        format!("До {limit} полигонов"),
+                                    );
+                                }
+                            });
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut self.filters.exact, "Точная фраза в названии");
+                    ui.checkbox(&mut self.filters.thumbnail, "С миниатюрой");
+                    let label = if self.source == Source::Commons {
+                        "Можно импортировать"
+                    } else {
+                        "Можно скачать на сайте"
+                    };
+                    ui.checkbox(&mut self.filters.downloadable, label);
+                    if self.filters != Filters::default() || self.sort.is_some() {
+                        if ui.button("Сбросить").clicked() {
+                            self.filters = Filters::default();
+                            self.sort = None;
+                        }
+                    }
+                });
+            });
+        if submit || source_changed || self.filters != old_filters || self.sort != old_sort {
+            self.reset(ui.ctx());
+        }
+        if self.source == Source::Commons {
+            ui.horizontal(|ui| {
+                ui.label("Единицы STL при импорте");
+                egui::ComboBox::from_id_salt("market-units")
+                    .selected_text(["мм", "см", "дюймы", "м"][self.units])
+                    .show_ui(ui, |ui| {
+                        for (index, label) in ["мм", "см", "дюймы", "м"].into_iter().enumerate()
+                        {
+                            ui.selectable_value(&mut self.units, index, label);
+                        }
+                    });
+            });
+        }
+        ui.separator();
+        if let Some(error) = &self.error {
+            let retry = ui
+                .button("Повторить загрузку")
+                .on_hover_text(error)
+                .clicked();
+            ui.weak("Не удалось загрузить страницу каталога.");
+            if retry {
+                self.request(ui.ctx());
+            }
+        }
+        if !self.results.is_empty() {
+            ui.weak(format!("Загружено моделей · {}", self.results.len()));
+        }
+
+        let list_height = (ui.available_height() - 29.).max(85.);
+        let scroll = egui::ScrollArea::vertical()
+            .id_salt(("market-results", self.scroll_version))
+            .max_height(list_height)
+            .auto_shrink([false, true])
+            .show_rows(ui, 106., self.results.len(), |ui, rows| {
+                let mut action = None;
+                for row in rows.clone() {
+                    let entry = &self.results[row];
+                    match card(ui, theme, self.source, entry, self.images.get(&row), ready) {
+                        Some(CardAction::Preview) => {
+                            action = Some(Ok(Action::Preview(
+                                entry.clone(),
+                                [1., 10., 25.4, 1000.][self.units],
+                            )))
+                        }
+                        Some(CardAction::Website) => {
+                            action = Some(Err(entry.credit.source.clone()))
+                        }
+                        None => {}
+                    }
+                }
+                (rows, action)
+            });
+        let (visible, action) = scroll.inner;
+        self.load_images(ui.ctx(), visible);
+        if self.pending.is_none()
+            && self.error.is_none()
+            && self.next.is_some()
+            && scroll.state.offset.y + scroll.inner_rect.height() + 240. >= scroll.content_size.y
+        {
+            self.request(ui.ctx());
+        }
+        if self.pending.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.weak(if self.results.is_empty() {
+                    "Поиск моделей…"
+                } else {
+                    "Загрузка следующих моделей…"
+                });
+            });
+        } else if self.error.is_none() && self.next.is_none() {
+            ui.weak(if self.results.is_empty() {
+                "Модели не найдены. Попробуйте другой запрос или сбросьте фильтры."
+            } else {
+                "Вы дошли до конца выдачи."
+            });
+        }
+        match action {
+            Some(Ok(action)) => Some(action),
+            Some(Err(url)) => {
+                self.open_site(ui.ctx(), url);
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn open_site(&mut self, ctx: &egui::Context, url: String) {
+        #[cfg(windows)]
+        if ctx.viewport_id() != egui::ViewportId::ROOT {
+            self.browser.navigate(url);
+            ctx.request_repaint();
+            return;
+        }
+        ctx.open_url(egui::OpenUrl::new_tab(url));
+    }
+
     pub fn show(
         &mut self,
         ctx: &egui::Context,
@@ -367,210 +720,285 @@ impl Market {
         renderer: Option<&crate::gpu::Renderer>,
     ) -> Option<Action> {
         if !self.open {
+            #[cfg(windows)]
+            if self.browser.active() {
+                self.browser = browser::Browser::default();
+            }
             return None;
         }
-        if self.submitted.is_none() {
-            self.request(ctx, false);
+        if self.submitted.is_none() && !self.source.is_website() {
+            self.reset(ctx);
         }
-        self.poll(ctx);
-        let mut open = self.open;
+        self.poll();
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("thod3d-market"),
+            egui::ViewportBuilder::default()
+                .with_title(MARKET_TITLE)
+                .with_inner_size([1060., 740.])
+                .with_min_inner_size([620., 420.]),
+            |ctx, class| {
+                let mut action = None;
+                if class == egui::ViewportClass::Embedded {
+                    let mut open = self.open;
+                    egui::Window::new("Маркет моделей")
+                        .open(&mut open)
+                        .show(ctx, |ui| {
+                            action = self.content(ui, theme, ready, renderer);
+                        });
+                    self.open = open;
+                } else {
+                    if ctx.input(|input| input.viewport().close_requested()) {
+                        #[cfg(windows)]
+                        {
+                            self.browser = browser::Browser::default();
+                        }
+                        self.open = false;
+                        return None;
+                    }
+                    let fullscreen =
+                        ctx.input(|input| input.viewport().fullscreen.unwrap_or(false));
+                    egui::TopBottomPanel::top("market-window-bar")
+                        .frame(
+                            egui::Frame::none()
+                                .fill(theme.main)
+                                .inner_margin(egui::Margin::symmetric(16., 8.)),
+                        )
+                        .show(ctx, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.heading("Маркет моделей");
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .button(if fullscreen {
+                                                "Выйти из полноэкранного"
+                                            } else {
+                                                "Во весь экран"
+                                            })
+                                            .on_hover_text("F11")
+                                            .clicked()
+                                        {
+                                            ctx.send_viewport_cmd(
+                                                egui::ViewportCommand::Fullscreen(!fullscreen),
+                                            );
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                    if ctx.input(|input| input.key_pressed(egui::Key::F11)) {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
+                    }
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::none().fill(theme.main).inner_margin(14.))
+                        .show(ctx, |ui| {
+                            action = self.content(ui, theme, ready, renderer);
+                        });
+                }
+                action
+            },
+        )
+    }
+
+    fn content(
+        &mut self,
+        ui: &mut egui::Ui,
+        theme: Theme,
+        ready: bool,
+        renderer: Option<&crate::gpu::Renderer>,
+    ) -> Option<Action> {
         let mut action = None;
         let mut back = false;
-        egui::Window::new("Маркет моделей")
-            .open(&mut open)
-            .default_width(680.)
-            .min_width(340.)
-            .show(ctx, |ui| {
+        if !self.status.is_empty() {
+            ui.label(&self.status);
+        }
+        if let Some((project, path)) = &self.model {
+            if let Some(part) = project.parts.first() {
+                ui.separator();
+                ui.heading(&part.name);
+                let [x, y, z] = part.mesh.size();
+                ui.label(format!("{x:.2} × {y:.2} × {z:.2} мм"));
+                let (response, painter) = ui.allocate_painter(
+                    egui::vec2(
+                        ui.available_width(),
+                        (ui.available_height() - 47.).max(160.),
+                    ),
+                    Sense::drag(),
+                );
+                if response.dragged() {
+                    self.camera.orbit(ui.input(|i| i.pointer.delta()), false);
+                }
+                if response.hovered() {
+                    let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+                    self.camera.distance =
+                        (self.camera.distance * (-scroll * 0.002).exp()).clamp(0.1, 1e7);
+                }
+                painter.rect_filled(response.rect, 8., theme.scene);
+                crate::scene::draw(
+                    &painter,
+                    response.rect,
+                    project,
+                    theme,
+                    &self.camera,
+                    None,
+                    None,
+                    renderer,
+                    None,
+                );
                 ui.horizontal(|ui| {
-                    let search_width = (ui.available_width() - 220.).max(130.);
-                    let query = ui.add(
-                        egui::TextEdit::singleline(&mut self.query)
-                            .desired_width(search_width)
-                            .hint_text("Название модели, например car или vase"),
-                    );
-                    if ui.button("Найти").clicked()
-                        || query.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                    {
-                        self.request(ctx, false);
-                    }
-                    ui.hyperlink_to(
-                        "Wikimedia Commons",
-                        "https://commons.wikimedia.org/wiki/Category:STL_files",
-                    );
-                });
-                if !self.status.is_empty() {
-                    ui.label(&self.status);
-                }
-                if !ready {
-                    ui.weak("Выполняется операция. Параметры проекта пока недоступны.");
-                }
-                if let Some((project, path)) = &self.model {
-                    if let Some(part) = project.parts.first() {
-                        ui.separator();
-                        ui.heading(&part.name);
-                        let [x, y, z] = part.mesh.size();
-                        ui.label(format!("{x:.2} × {y:.2} × {z:.2} мм"));
-                        let (response, painter) = ui.allocate_painter(
-                            egui::vec2(ui.available_width(), 275.),
-                            Sense::drag(),
-                        );
-                        if response.dragged() {
-                            self.camera.orbit(ui.input(|i| i.pointer.delta()), false);
-                        }
-                        if response.hovered() {
-                            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-                            self.camera.distance =
-                                (self.camera.distance * (-scroll * 0.002).exp()).clamp(0.1, 1e7);
-                        }
-                        painter.rect_filled(response.rect, 8., theme.scene);
-                        crate::scene::draw(
-                            &painter,
-                            response.rect,
-                            project,
-                            theme,
-                            &self.camera,
-                            None,
-                            None,
-                            renderer,
-                            None,
-                        );
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add_enabled(
-                                    ready,
-                                    crate::chrome::primary("Добавить в проект", theme),
-                                )
-                                .clicked()
-                            {
-                                action = Some(Action::Add);
-                            }
-                            if ui.button("Сохранить STL…").clicked() {
-                                if let Some(target) = rfd::FileDialog::new()
-                                    .add_filter("Модель STL", &["stl"])
-                                    .set_file_name("Модель.stl")
-                                    .save_file()
-                                {
-                                    self.status = match save_download(path, &target) {
-                                        Ok(()) => "STL сохранён".into(),
-                                        Err(err) => format!("Не удалось сохранить STL: {err:#}"),
-                                    };
-                                }
-                            }
-                            if ui.button("К результатам").clicked() {
-                                back = true;
-                            }
-                        });
-                    }
-                } else {
-                    ui.horizontal(|ui| {
-                        ui.label("Единицы STL");
-                        egui::ComboBox::from_id_salt("market-units")
-                            .selected_text(["мм", "см", "дюймы"][self.units])
-                            .show_ui(ui, |ui| {
-                                for (i, text) in ["мм", "см", "дюймы"].into_iter().enumerate()
-                                {
-                                    ui.selectable_value(&mut self.units, i, text);
-                                }
-                            });
-                    });
-                    egui::ScrollArea::vertical()
-                        .max_height((ctx.screen_rect().height() * 0.66).clamp(200., 570.))
-                        .show(ui, |ui| {
-                            for card in &self.results {
-                                let card_width = ui.available_width();
-                                egui::Frame::none()
-                                    .fill(theme.field)
-                                    .rounding(8.)
-                                    .inner_margin(9.)
-                                    .show(ui, |ui| {
-                                        ui.set_min_width((card_width - 18.).max(0.));
-                                        ui.horizontal(|ui| {
-                                            if let Some(image) = &card.image {
-                                                ui.add(
-                                                    egui::Image::new(image)
-                                                        .fit_to_exact_size(egui::vec2(112., 76.)),
-                                                );
-                                            } else {
-                                                let (rect, _) = ui.allocate_exact_size(
-                                                    egui::vec2(112., 76.),
-                                                    Sense::hover(),
-                                                );
-                                                ui.painter().rect_filled(rect, 6., theme.scene);
-                                                ui.painter().text(
-                                                    rect.center(),
-                                                    egui::Align2::CENTER_CENTER,
-                                                    "STL",
-                                                    egui::FontId::proportional(16.),
-                                                    theme.muted,
-                                                );
-                                            }
-                                            ui.vertical(|ui| {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(&card.entry.name)
-                                                            .strong(),
-                                                    )
-                                                    .truncate(),
-                                                )
-                                                .on_hover_text(&card.entry.name);
-                                                ui.horizontal_wrapped(|ui| {
-                                                    ui.weak(format!(
-                                                        "{:.2} МиБ",
-                                                        card.entry.bytes as f64 / 1048576.
-                                                    ));
-                                                    if !card.entry.credit.author.is_empty() {
-                                                        ui.weak(card.entry.credit.author_caption())
-                                                            .on_hover_text(
-                                                                &card.entry.credit.author,
-                                                            );
-                                                    }
-                                                    ui.hyperlink_to(
-                                                        if card.entry.credit.license.is_empty() {
-                                                            "Лицензия и автор"
-                                                        } else {
-                                                            &card.entry.credit.license
-                                                        },
-                                                        &card.entry.credit.source,
-                                                    );
-                                                });
-                                                if ui
-                                                    .add_enabled(
-                                                        ready && card.entry.bytes <= MAX_FILE,
-                                                        egui::Button::new(
-                                                            "Скачать и посмотреть в 3D",
-                                                        ),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    action = Some(Action::Preview(
-                                                        card.entry.clone(),
-                                                        [1., 10., 25.4][self.units],
-                                                    ));
-                                                }
-                                            });
-                                        });
-                                    });
-                            }
-                        });
                     if ui
-                        .add_enabled(
-                            self.pending.is_none()
-                                && self.offset.is_some()
-                                && self.results.len() < 120,
-                            egui::Button::new("Показать ещё"),
-                        )
+                        .add_enabled(ready, crate::chrome::primary("Добавить в проект", theme))
                         .clicked()
                     {
-                        self.request(ctx, true);
+                        action = Some(Action::Add);
                     }
-                }
-            });
-        self.open = open;
+                    if ui.button("Сохранить STL…").clicked() {
+                        if let Some(target) = rfd::FileDialog::new()
+                            .add_filter("Модель STL", &["stl"])
+                            .set_file_name("Модель.stl")
+                            .save_file()
+                        {
+                            self.status = match save_download(path, &target) {
+                                Ok(()) => "STL сохранён".into(),
+                                Err(err) => format!("Не удалось сохранить STL: {err:#}"),
+                            };
+                        }
+                    }
+                    if ui.button("К результатам").clicked() {
+                        back = true;
+                    }
+                });
+            }
+        } else {
+            action = self.browse(ui, theme, ready);
+        }
         if back {
+            self.status.clear();
             self.model = None;
         }
         action
     }
+}
+
+fn select_choice(
+    ui: &mut egui::Ui,
+    id: &'static str,
+    default_label: Option<&str>,
+    current: &mut Choice,
+    choices: &[Choice],
+) {
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(if current.label.is_empty() {
+            default_label.unwrap_or("")
+        } else {
+            current.label
+        })
+        .show_ui(ui, |ui| {
+            if let Some(label) = default_label {
+                ui.selectable_value(current, Choice::default(), label);
+            }
+            for choice in choices {
+                ui.selectable_value(current, *choice, choice.label);
+            }
+        });
+}
+
+fn card(
+    ui: &mut egui::Ui,
+    theme: Theme,
+    source: Source,
+    entry: &Entry,
+    image: Option<&egui::TextureHandle>,
+    ready: bool,
+) -> Option<CardAction> {
+    let width = ui.available_width();
+    egui::Frame::none()
+        .fill(theme.field)
+        .rounding(9.)
+        .inner_margin(8.)
+        .show(ui, |ui| {
+            ui.set_min_width((width - 16.).max(0.));
+            ui.horizontal(|ui| {
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(108., 76.), Sense::hover());
+                let painter = ui.painter();
+                painter.rect_filled(rect, 5., theme.scene);
+                if let Some(image) = image {
+                    let size = image.size_vec2();
+                    let scale = (rect.width() / size.x).min(rect.height() / size.y);
+                    painter.image(
+                        image.id(),
+                        egui::Rect::from_center_size(rect.center(), size * scale),
+                        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+                        egui::Color32::WHITE,
+                    );
+                } else {
+                    painter.text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        if source == Source::Commons {
+                            "STL"
+                        } else {
+                            "3D"
+                        },
+                        egui::FontId::proportional(16.),
+                        theme.muted,
+                    );
+                }
+                ui.vertical(|ui| {
+                    ui.add(egui::Label::new(egui::RichText::new(&entry.name).strong()).truncate())
+                        .on_hover_text(&entry.name);
+                    let author = if entry.credit.author.is_empty() {
+                        "Автор не указан".to_owned()
+                    } else {
+                        entry.credit.author_caption()
+                    };
+                    let info = if source == Source::Commons {
+                        format!("STL · {:.2} МиБ", entry.bytes as f64 / 1048576.)
+                    } else if let Some(faces) = entry.faces {
+                        format!("{faces} полигонов")
+                    } else {
+                        String::new()
+                    };
+                    let attribution = [info.as_str(), author.as_str(), &entry.credit.license]
+                        .into_iter()
+                        .filter(|part| !part.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    ui.add(egui::Label::new(egui::RichText::new(&attribution).weak()).truncate())
+                        .on_hover_text(&attribution);
+                    if source == Source::Commons {
+                        ui.horizontal(|ui| {
+                            let result = ui
+                                .add_enabled(
+                                    ready && entry.downloadable,
+                                    egui::Button::new("Посмотреть в 3D"),
+                                )
+                                .on_disabled_hover_text(if entry.downloadable {
+                                    "Дождитесь завершения текущей операции"
+                                } else {
+                                    "Встроенный импорт поддерживает STL размером до 80 МиБ"
+                                })
+                                .clicked();
+                            ui.hyperlink_to("Источник ↗", &entry.credit.source);
+                            result.then_some(CardAction::Preview)
+                        })
+                        .inner
+                    } else {
+                        ui.link(if entry.downloadable {
+                            "Модель и скачивание ↗"
+                        } else {
+                            "Открыть модель ↗"
+                        })
+                        .on_hover_text(&entry.credit.source)
+                        .clicked()
+                        .then_some(CardAction::Website)
+                    }
+                })
+                .inner
+            })
+            .inner
+        })
+        .inner
 }
 
 fn save_download(source: &Path, target: &Path) -> Result<()> {
@@ -605,19 +1033,75 @@ mod tests {
         assert_eq!(parsed.entries.len(), 1);
         assert_eq!(parsed.entries[0].credit.author, "Alex & Co.");
         assert_eq!(parsed.entries[0].credit.license, "CC BY 4.0");
-        assert_eq!(parsed.next.unwrap().1, 12);
+        assert_eq!(
+            parsed.next,
+            Some(Continuation::Commons("gsroffset||".into(), 12))
+        );
+    }
+
+    #[test]
+    fn feed_keeps_loading_past_old_cap_and_ignores_duplicate_entries() {
+        let mut market = Market::default();
+        for page in 0..8 {
+            let start = page * 24;
+            let cursor = Continuation::Commons("continue".into(), start);
+            let (sender, receiver) = mpsc::channel();
+            market.pending = Some(receiver);
+            let entries = (start.saturating_sub(1)..start + 24)
+                .map(|id| Entry {
+                    id,
+                    name: id.to_string(),
+                    file: String::new(),
+                    thumbnail: None,
+                    bytes: 0,
+                    revision: String::new(),
+                    credit: Credit {
+                        source: String::new(),
+                        author: String::new(),
+                        license: String::new(),
+                    },
+                    faces: None,
+                    downloadable: false,
+                })
+                .collect();
+            sender
+                .send(Ok(Page {
+                    entries,
+                    next: Some(cursor.clone()),
+                }))
+                .unwrap();
+            market.poll();
+            assert_eq!(market.next.as_ref(), Some(&cursor));
+        }
+        assert_eq!(market.results.len(), 192);
+        let (sender, receiver) = mpsc::channel();
+        market.pending = Some(receiver);
+        sender
+            .send(Ok(Page {
+                entries: Vec::new(),
+                next: None,
+            }))
+            .unwrap();
+        market.poll();
+        assert!(market.next.is_none());
     }
 
     #[test]
     #[ignore = "downloads a model from the live Wikimedia Commons API"]
     fn commons_search_thumbnail_and_download_work() -> Result<()> {
-        let content = search("Kalpis", None)?;
+        let content = Search {
+            text: "Kalpis".into(),
+            source: Source::Commons,
+            sort: Source::Commons.sorts()[0],
+            filters: Filters::default(),
+        }
+        .page(None)?;
         let entry = content
             .entries
             .iter()
             .find(|entry| entry.name.to_lowercase().contains("kalpis"))
             .context("В поиске Commons нет тестовой модели")?;
-        assert!(thumbnail(entry, &agent(15)).is_some());
+        assert!(thumbnail(entry.thumbnail.as_deref().unwrap(), &agent(15)).is_some());
         let temp = tempfile::tempdir()?;
         let (model, path) = prepare(entry, 1., &temp.path().join("progress.txt"))?;
         let part = model.parts.first().context("Модель не импортировалась")?;

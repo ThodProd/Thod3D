@@ -15,7 +15,11 @@ const CAPABILITIES: &str = r"Software\ThodProd\Thod3D\Capabilities";
 const REGISTERED: &str = r"Software\RegisteredApplications";
 const APPLICATION: &str = r"Applications\thod3d.exe";
 const APP_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\App Paths\thod3d.exe";
-const EXTENSIONS: &[&str] = &[".stl", ".obj", ".3mf", ".thod3d"];
+fn extensions() -> impl Iterator<Item = String> {
+    crate::import::OPEN_FORMATS
+        .iter()
+        .map(|ext| format!(".{ext}"))
+}
 
 pub fn run(flag: &Path) -> Option<Result<()>> {
     let user = RegKey::predef(HKEY_CURRENT_USER);
@@ -83,9 +87,9 @@ fn register(user: &RegKey) -> Result<()> {
     capabilities.set_value("ApplicationIcon", &icon)?;
     let supported = application.create_subkey("SupportedTypes")?.0;
     let associations = capabilities.create_subkey("FileAssociations")?.0;
-    for extension in EXTENSIONS {
-        supported.set_value(extension, &"")?;
-        associations.set_value(extension, &PROG_ID)?;
+    for extension in extensions() {
+        supported.set_value(&extension, &"")?;
+        associations.set_value(&extension, &PROG_ID)?;
         classes
             .create_subkey(format!(r"{extension}\OpenWithProgids"))?
             .0
@@ -128,7 +132,7 @@ fn unregister(user: &RegKey) -> Result<()> {
         return Ok(());
     }
     if let Some(classes) = optional(user.open_subkey_with_flags(CLASSES, KEY_READ | KEY_WRITE))? {
-        for extension in EXTENSIONS {
+        for extension in extensions() {
             if let Some(key) = optional(
                 classes
                     .open_subkey_with_flags(format!(r"{extension}\OpenWithProgids"), KEY_SET_VALUE),

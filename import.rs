@@ -5,6 +5,40 @@ use crate::{
 use anyhow::{bail, ensure, Context, Result};
 use std::{collections::HashMap, fs, io::Read, path::Path};
 
+mod archive;
+mod esx;
+mod ply;
+mod scene_formats;
+mod usd;
+pub use scene_formats::{Asset, Clip};
+
+pub const FILE_FORMATS: &[&str] = &[
+    "stl", "obj", "3mf", "glb", "gltf", "fbx", "usd", "usda", "usdc", "usdz", "esx", "ply",
+];
+pub const OPEN_FORMATS: &[&str] = &[
+    "thod3d", "stl", "obj", "3mf", "glb", "gltf", "fbx", "usd", "usda", "usdc", "usdz", "esx",
+    "ply",
+];
+
+pub fn extension(path: &Path) -> String {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+pub fn is_model_file(path: &Path) -> bool {
+    FILE_FORMATS.contains(&extension(path).as_str())
+}
+
+pub fn can_animate(path: &Path) -> bool {
+    matches!(extension(path).as_str(), "glb" | "gltf" | "fbx")
+}
+
+pub fn has_units(path: &Path) -> bool {
+    !matches!(extension(path).as_str(), "stl" | "obj" | "ply")
+}
+
 type Transform = [f32; 12];
 const IDENTITY: Transform = [1., 0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0.];
 
@@ -39,6 +73,11 @@ fn transform(node: roxmltree::Node<'_, '_>) -> Result<Transform> {
 struct Model<'a, 'input> {
     objects: HashMap<u32, roxmltree::Node<'a, 'input>>,
     resources: roxmltree::Node<'a, 'input>,
+}
+
+struct Assembly<'a, 'input> {
+    parts: HashMap<&'a str, Model<'a, 'input>>,
+    root: &'a str,
     scale: f32,
 }
 
@@ -76,10 +115,44 @@ fn color(resources: roxmltree::Node<'_, '_>, object: roxmltree::Node<'_, '_>) ->
     Some([(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8])
 }
 
-impl Model<'_, '_> {
+const PRODUCTION: &str = "http://schemas.microsoft.com/3dmanufacturing/production/2015/06";
+
+fn package_model_path(path: &str) -> Result<String> {
+    let path = path.strip_prefix('/').unwrap_or(path);
+    let mut decoded = Vec::with_capacity(path.len());
+    let mut bytes = path.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let mut hex = || {
+                bytes
+                    .next()
+                    .and_then(|b| char::from(b).to_digit(16))
+                    .context("Неверное кодирование пути внутри 3MF")
+            };
+            decoded.push((hex()? * 16 + hex()?) as u8);
+        } else {
+            decoded.push(byte);
+        }
+    }
+    let path = String::from_utf8(decoded)?;
+    ensure!(
+        !path
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\\' | ':' | '?' | '#'))
+            && path
+                .split('/')
+                .all(|segment| !matches!(segment, "" | "." | ".."))
+            && path.to_ascii_lowercase().ends_with(".model"),
+        "Неверный путь к компоненту внутри 3MF"
+    );
+    Ok(path)
+}
+
+impl Assembly<'_, '_> {
     fn add(
         &self,
         p: &mut Project,
+        stream: &str,
         obj: u32,
         matrix: Transform,
         group: Option<u32>,
@@ -90,7 +163,11 @@ impl Model<'_, '_> {
             p.parts.len() + p.groups.len() < 20000,
             "Слишком много объектов в 3MF"
         );
-        let node = *self.objects.get(&obj).context("Не найден компонент 3MF")?;
+        let model = self
+            .parts
+            .get(stream)
+            .context("Не найден файл компонента 3MF")?;
+        let node = *model.objects.get(&obj).context("Не найден компонент 3MF")?;
         let fallback = format!("Деталь {obj}");
         let name = node
             .attribute("name")
@@ -99,12 +176,10 @@ impl Model<'_, '_> {
         if let Some(components) = children(node, "components").next() {
             let parent = p.add_group(name, group);
             for item in children(components, "component") {
-                ensure!(
-                    !item.attributes().any(|a| a.name() == "path"),
-                    "Внешние компоненты 3MF пока не поддерживаются"
-                );
+                let part = self.referenced_stream(item, stream)?;
                 self.add(
                     p,
+                    &part,
                     attr(item, "objectid")?,
                     compose(matrix, transform(item)?),
                     Some(parent),
@@ -142,11 +217,26 @@ impl Model<'_, '_> {
                 }
                 tris.push(tri);
             }
-            insert(p, name, Mesh { tris }, group, color(self.resources, node))?;
+            insert(p, name, Mesh { tris }, group, color(model.resources, node))?;
         } else {
             bail!("Объект 3MF не содержит сетку или компоненты");
         }
         Ok(())
+    }
+
+    fn referenced_stream<'s>(
+        &self,
+        node: roxmltree::Node<'_, '_>,
+        current: &'s str,
+    ) -> Result<std::borrow::Cow<'s, str>> {
+        let Some(path) = node.attribute((PRODUCTION, "path")) else {
+            return Ok(std::borrow::Cow::Borrowed(current));
+        };
+        ensure!(
+            current == self.root,
+            "Ссылка на модель за пределами корневой сборки 3MF"
+        );
+        Ok(std::borrow::Cow::Owned(package_model_path(path)?))
     }
 }
 
@@ -159,17 +249,31 @@ fn read_3mf(p: &mut Project, path: &Path) -> Result<()> {
         .read_to_string(&mut rels)?;
     let rels = roxmltree::Document::parse(&rels)?;
     let target = children(rels.root_element(), "Relationship")
-        .find(|n| n.attribute("Type").is_some_and(|s| s.ends_with("/3dmodel")))
+        .find(|n| {
+            n.attribute("Type").is_some_and(|s| s.ends_with("/3dmodel"))
+                && n.attribute("TargetMode") != Some("External")
+        })
         .and_then(|n| n.attribute("Target"))
         .context("В 3MF нет ссылки на модель")?;
-    let mut xml = String::new();
-    let mut entry = archive.by_name(target.trim_start_matches('/'))?;
-    ensure!(
-        entry.size() <= 256 * 1024 * 1024,
-        "XML 3MF превышает 256 МБ"
-    );
-    entry.read_to_string(&mut xml)?;
-    let doc = roxmltree::Document::parse(&xml)?;
+    let target = package_model_path(target)?;
+    let mut remaining = 256 * 1024 * 1024;
+    let mut read_model = |name: &str| -> Result<String> {
+        let entry = archive
+            .by_name(name)
+            .with_context(|| format!("В 3MF отсутствует {name}"))?;
+        ensure!(
+            entry.size() <= remaining,
+            "Модели в архиве 3MF превышают 256 МиБ после распаковки"
+        );
+        let mut xml = String::new();
+        entry.take(remaining + 1).read_to_string(&mut xml)?;
+        remaining = remaining
+            .checked_sub(xml.len() as u64)
+            .context("Превышен лимит распаковки 3MF")?;
+        Ok(xml)
+    };
+    let root_xml = read_model(&target)?;
+    let doc = roxmltree::Document::parse(&root_xml)?;
     let root = doc.root_element();
     let scale = match root.attribute("unit").unwrap_or("millimeter") {
         "micron" => 0.001,
@@ -180,22 +284,53 @@ fn read_3mf(p: &mut Project, path: &Path) -> Result<()> {
         "meter" => 1000.,
         unit => bail!("Неизвестная единица 3MF: {unit}"),
     };
-    let resources = children(root, "resources")
-        .next()
-        .context("В 3MF нет ресурсов")?;
-    let objects = children(resources, "object")
-        .map(|n| Ok((attr(n, "id")?, n)))
+    let mut streams = HashMap::new();
+    for node in root
+        .descendants()
+        .filter(|node| matches!(node.tag_name().name(), "item" | "component"))
+    {
+        if let Some(path) = node.attribute((PRODUCTION, "path")) {
+            let path = package_model_path(path)?;
+            if path != target && !streams.contains_key(&path) {
+                let xml = read_model(&path)?;
+                streams.insert(path, xml);
+            }
+        }
+    }
+    let documents = streams
+        .iter()
+        .map(|(path, xml)| Ok((path.as_str(), roxmltree::Document::parse(xml)?)))
+        .collect::<Result<Vec<_>>>()?;
+    let parts = std::iter::once((target.as_str(), &doc))
+        .chain(documents.iter().map(|(name, doc)| (*name, doc)))
+        .map(|(name, doc)| {
+            let resources = children(doc.root_element(), "resources")
+                .next()
+                .context("В 3MF нет ресурсов")?;
+            let objects = children(resources, "object")
+                .map(|node| Ok((attr(node, "id")?, node)))
+                .collect::<Result<_>>()?;
+            Ok((name, Model { objects, resources }))
+        })
         .collect::<Result<_>>()?;
-    let model = Model {
-        objects,
-        resources,
+    let assembly = Assembly {
+        parts,
         scale,
+        root: &target,
     };
     let build = children(root, "build")
         .next()
         .context("В 3MF нет списка деталей")?;
     for item in children(build, "item") {
-        model.add(p, attr(item, "objectid")?, transform(item)?, None, 0)?;
+        let stream = assembly.referenced_stream(item, &target)?;
+        assembly.add(
+            p,
+            &stream,
+            attr(item, "objectid")?,
+            transform(item)?,
+            None,
+            0,
+        )?;
     }
     Ok(())
 }
@@ -216,6 +351,40 @@ fn insert(
     Ok(())
 }
 
+fn triangulate_face(points: &[V3]) -> Result<Vec<[V3; 3]>> {
+    if let [a, b, c] = points {
+        return Ok(vec![[*a, *b, *c]]);
+    }
+    ensure!(points.len() <= 65_536, "Слишком сложный многоугольник");
+    let p: Vec<_> = points.iter().copied().map(glam::Vec3::from_array).collect();
+    let normal = p
+        .iter()
+        .copied()
+        .zip(p.iter().copied().cycle().skip(1))
+        .map(|(a, b)| a.cross(b))
+        .sum::<glam::Vec3>();
+    let dominant = normal.abs().max_position();
+    let x = (dominant + 1) % 3;
+    let y = (dominant + 2) % 3;
+    let flattened = points
+        .iter()
+        .flat_map(|v| [v[x] as f64, v[y] as f64])
+        .collect::<Vec<_>>();
+    let triangles = earcutr::earcut(&flattened, &[], 2)
+        .map_err(|_| anyhow::anyhow!("Не удалось разбить многоугольник"))?;
+    Ok(triangles
+        .chunks_exact(3)
+        .map(|i| {
+            let mut face = [points[i[0]], points[i[1]], points[i[2]]];
+            let n = glam::Vec3::from_array(crate::model::normal(&face));
+            if n.dot(normal) < 0. {
+                face.swap(1, 2);
+            }
+            face
+        })
+        .collect())
+}
+
 pub fn import(p: &mut Project, path: &Path, unit_scale: f32) -> Result<String> {
     ensure!(
         path.metadata()?.len() <= 256 * 1024 * 1024,
@@ -225,19 +394,22 @@ pub fn import(p: &mut Project, path: &Path, unit_scale: f32) -> Result<String> {
         unit_scale.is_finite() && unit_scale > 0.,
         "Масштаб единиц должен быть положительным"
     );
+    if extension(path) == "zip" {
+        return import(p, &archive::unpack(path)?, unit_scale);
+    }
     let name = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("Деталь");
     let before = p.parts.len();
-    match path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase()
-        .as_str()
-    {
+    match extension(path).as_str() {
         "3mf" => read_3mf(p, path)?,
+        "esx" => esx::read(p, path, name)?,
+        "ply" => ply::read(p, path, name, unit_scale)?,
+        "usd" | "usda" | "usdc" | "usdz" => usd::read(p, path, name)?,
+        "glb" | "gltf" | "fbx" => {
+            Asset::load(path)?.append(p, name, None, 0., &[])?;
+        }
         "stl" => {
             let mut mesh = Mesh::read_stl(path)?;
             mesh.scale([unit_scale; 3]);
@@ -281,7 +453,10 @@ pub fn import(p: &mut Project, path: &Path, unit_scale: f32) -> Result<String> {
                 insert(p, &object.name, Mesh { tris }, group, None)?;
             }
         }
-        ext => bail!("Формат .{ext} не поддерживается. Доступны STL, OBJ и 3MF"),
+        ext => bail!(
+            "Формат .{ext} не поддерживается. Доступны {}",
+            FILE_FORMATS.join(", ")
+        ),
     }
     ensure!(p.parts.len() > before, "В файле нет деталей");
     let source = std::fs::canonicalize(path)?;
@@ -293,4 +468,140 @@ pub fn import(p: &mut Project, path: &Path, unit_scale: f32) -> Result<String> {
         "Импортировано деталей — {}",
         p.parts.len() - before
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn production_3mf_resolves_split_models_from_build_and_components() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let file = folder.path().join("assembly.3mf");
+        let mut archive = zip::ZipWriter::new(fs::File::create(&file)?);
+        let child = r#"<model unit="millimeter">
+<resources><object id="1" name="External"><mesh><vertices>
+<vertex x="0" y="0" z="0"/><vertex x="1" y="0" z="0"/><vertex x="0" y="1" z="0"/>
+</vertices><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh></object></resources>
+<build><item objectid="999"/></build></model>"#;
+        let root = format!(
+            r#"<model xmlns:p="{PRODUCTION}" unit="millimeter">
+<resources><object id="1" name="Assembly"><components>
+<component objectid="1" p:path="/3D/Objects/external%20part.model" transform="1 0 0 0 1 0 0 0 1 3 0 0"/>
+</components></object></resources><build>
+<item objectid="1" transform="1 0 0 0 1 0 0 0 1 2 0 0"/>
+<item objectid="1" p:path="/3D/Objects/external%20part.model" transform="1 0 0 0 1 0 0 0 1 8 0 0"/>
+</build></model>"#
+        );
+        for (path, data) in [
+            (
+                "_rels/.rels",
+                r#"<Relationships><Relationship Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel" Target="/3D/3dmodel.model"/></Relationships>"#,
+            ),
+            ("3D/3dmodel.model", root.as_str()),
+            ("3D/Objects/external part.model", child),
+        ] {
+            archive.start_file(path, zip::write::SimpleFileOptions::default())?;
+            archive.write_all(data.as_bytes())?;
+        }
+        archive.finish()?;
+        let mut project = Project::default();
+        import(&mut project, &file, 1.)?;
+        assert_eq!(project.parts.len(), 2);
+        assert_eq!(project.parts[0].mesh.bounds().0[0], 5.);
+        assert_eq!(project.parts[1].mesh.bounds().0[0], 8.);
+        assert!(project.parts[0].group.is_some());
+        assert!(package_model_path("/3D/%2e%2e/private.model").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn usd_mesh_respects_stage_axes_units_and_transform() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("scene.usda");
+        fs::write(
+            &path,
+            r#"#usda 1.0
+(
+    upAxis = "Y"
+    metersPerUnit = 0.01
+)
+def Xform "Root" {
+    double3 xformOp:translate = (2, 3, 5)
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+    def Mesh "Triangle" {
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+        int[] faceVertexCounts = [3]
+        int[] faceVertexIndices = [0, 1, 2]
+    }
+}"#,
+        )?;
+        let mut project = Project::default();
+        import(&mut project, &path, 1.)?;
+        assert_eq!(project.parts[0].mesh.tris[0][0], [20., -50., 30.]);
+        let archive = folder.path().join("scene.usdz");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&archive)?);
+        zip.start_file(
+            "scene.usda",
+            zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored)
+                .with_alignment(64),
+        )?;
+        zip.write_all(&fs::read(path)?)?;
+        zip.finish()?;
+        let mut packaged = Project::default();
+        import(&mut packaged, &archive, 1.)?;
+        assert_eq!(packaged.parts[0].mesh.tris, project.parts[0].mesh.tris);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "uses a public GLB or FBX fixture supplied in THOD3D_TEST_GLTF / THOD3D_TEST_FBX"]
+    fn animated_model_advances_within_a_clip() -> Result<()> {
+        for variable in ["THOD3D_TEST_GLTF", "THOD3D_TEST_FBX"] {
+            let path = std::env::var_os(variable).with_context(|| format!("Нет {variable}"))?;
+            let asset = Asset::load(Path::new(&path))?;
+            let clips = asset.clips();
+            let clip = clips
+                .first()
+                .with_context(|| format!("Нет клипа в {variable}"))?;
+            assert!(clip.duration > 0.);
+            let mut first = Project::default();
+            let mut later = Project::default();
+            asset.append(&mut first, "Test", Some(0), 0., &[])?;
+            asset.append(&mut later, "Test", Some(0), clip.duration * 0.4, &[])?;
+            assert!(
+                first
+                    .parts
+                    .iter()
+                    .zip(&later.parts)
+                    .any(|(a, b)| a.mesh.tris != b.mesh.tris),
+                "{variable}"
+            );
+            if variable == "THOD3D_TEST_GLTF" {
+                assert!(first.parts.iter().any(|p| p.render_texture().is_some()));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "uses a user-provided sample set by THOD3D_TEST_ESX"]
+    fn polycam_plan_imports_walls_and_floors() -> Result<()> {
+        let path = std::env::var_os("THOD3D_TEST_ESX").context("Нет THOD3D_TEST_ESX")?;
+        let mut project = Project::default();
+        import(&mut project, Path::new(&path), 1.)?;
+        project.validate()?;
+        assert!(
+            project
+                .parts
+                .iter()
+                .filter(|part| part.name.starts_with("Стена"))
+                .count()
+                > 20
+        );
+        assert!(project.groups.iter().any(|group| group.name == "Полы"));
+        Ok(())
+    }
 }

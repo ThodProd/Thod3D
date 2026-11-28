@@ -334,6 +334,67 @@ pub enum Kind {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+pub struct TextureImage {
+    pub width: u32,
+    pub height: u32,
+    #[serde(with = "texture_bytes")]
+    pub rgba: Vec<u8>,
+}
+
+impl TextureImage {
+    pub fn read(data: &[u8]) -> anyhow::Result<Self> {
+        use image::ImageReader;
+        let mut reader = ImageReader::new(std::io::Cursor::new(data)).with_guessed_format()?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(12_000);
+        limits.max_image_height = Some(12_000);
+        limits.max_alloc = Some(384 * 1024 * 1024);
+        reader.limits(limits);
+        let image = reader.decode()?;
+        let image = if image.width() > 4096 || image.height() > 4096 {
+            image.thumbnail(4096, 4096)
+        } else {
+            image
+        }
+        .into_rgba8();
+        Ok(Self {
+            width: image.width(),
+            height: image.height(),
+            rgba: image.into_raw(),
+        })
+    }
+
+    pub fn valid(&self) -> bool {
+        self.width > 0
+            && self.height > 0
+            && self.width <= 4096
+            && self.height <= 4096
+            && (self.width as usize) * (self.height as usize) * 4 == self.rgba.len()
+    }
+}
+
+mod texture_bytes {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use serde::{Deserialize, Deserializer, Serializer};
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&STANDARD.encode(bytes))
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        let encoding = String::deserialize(deserializer)?;
+        if encoding.len() > 90_000_000 {
+            return Err(serde::de::Error::custom("Текстура слишком большая"));
+        }
+        STANDARD.decode(encoding).map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct TextureMap {
+    pub image: Arc<TextureImage>,
+    pub faces: Vec<[[f32; 2]; 3]>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Part {
     pub id: u32,
     pub name: String,
@@ -346,6 +407,8 @@ pub struct Part {
     pub group: Option<u32>,
     #[serde(default)]
     pub color: Option<[u8; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub texture: Option<Arc<TextureMap>>,
     #[serde(default)]
     pub source: Option<PathBuf>,
     #[serde(default)]
@@ -364,6 +427,12 @@ pub struct Part {
 }
 
 impl Part {
+    pub fn render_texture(&self) -> Option<&Arc<TextureMap>> {
+        self.texture.as_ref().filter(|map| {
+            map.faces.len() == self.mesh.tris.len() && self.holes.is_empty() && map.image.valid()
+        })
+    }
+
     pub fn rebuild(&mut self) -> anyhow::Result<()> {
         let mut m = Mesh::default();
         match self.kind {

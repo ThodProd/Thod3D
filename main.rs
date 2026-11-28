@@ -14,7 +14,9 @@ mod live_edit;
 mod marketplace;
 mod model;
 mod model_catalog;
+mod motion;
 mod project_file;
+mod scanner;
 mod scene;
 #[cfg(windows)]
 mod shell;
@@ -225,6 +227,8 @@ struct App {
     pick_profile_target: bool,
     dimensions: dimensions::Dimensions,
     market: marketplace::Market,
+    motion: Option<motion::Motion>,
+    scanner: scanner::Scanner,
     cut: cut_tool::CutTool,
     live_edit: live_edit::LiveEdit,
     face_mode: bool,
@@ -300,6 +304,8 @@ impl App {
             pick_profile_target: false,
             dimensions,
             market: marketplace::Market::default(),
+            motion: None,
+            scanner: scanner::Scanner::default(),
             cut: cut_tool::CutTool::default(),
             live_edit: live_edit::LiveEdit::default(),
             face_mode: false,
@@ -478,7 +484,8 @@ impl App {
     }
     fn choose_open(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Модели и проекты", &["thod3d", "stl", "obj", "3mf"])
+            .add_filter("Модели и проекты", import::OPEN_FORMATS)
+            .add_filter("Архив модели", &["zip"])
             .add_filter("Проект Thod3D", &["thod3d"])
             .pick_file()
         {
@@ -1225,16 +1232,33 @@ impl App {
                     }
                 });
                 if button(ui, Icon::Catalog, "Маркет моделей", self.market.open)
-                    .on_hover_text("Поиск STL из Wikimedia Commons. Скачайте модель, осмотрите её и добавьте в проект.")
-                    .clicked() {
+                    .on_hover_text("Поиск и скачивание моделей из онлайн-каталогов.")
+                    .clicked()
+                {
                     self.market.open = !self.market.open;
                 }
-                if ui.add_enabled_ui(self.project.parts.iter().any(|part| {
-                    self.project.is_visible(part) && part.support_for.is_empty()
-                }), |ui| {
-                    button(ui, Icon::Supports, "Опоры печати", false)
-                        .on_hover_text("Построить опоры под нависающими поверхностями модели.")
-                }).inner.clicked() {
+                if button(ui, Icon::Face, "3D-сканирование", self.scanner.open)
+                    .on_hover_text(
+                        "Подключить телефон по QR-коду и построить 3D-модель из фотографий.",
+                    )
+                    .clicked()
+                {
+                    self.scanner.toggle(ui.ctx());
+                }
+                if ui
+                    .add_enabled_ui(
+                        self.project.parts.iter().any(|part| {
+                            self.project.is_visible(part) && part.support_for.is_empty()
+                        }),
+                        |ui| {
+                            button(ui, Icon::Supports, "Опоры печати", false).on_hover_text(
+                                "Построить опоры под нависающими поверхностями модели.",
+                            )
+                        },
+                    )
+                    .inner
+                    .clicked()
+                {
                     self.open_tool("generate_supports", "Опоры для печати", true);
                 }
                 ui.add_enabled_ui(
@@ -2668,6 +2692,11 @@ impl App {
         let body = matches!(p.kind, model::Kind::Body { .. });
         let holes = p.holes.clone();
         let locked = p.locked;
+        let animated_source = p
+            .source
+            .as_ref()
+            .filter(|path| import::can_animate(path))
+            .cloned();
         ui.label(RichText::new(&p.name).strong().size(17.));
         if !p.support_for.is_empty() {
             ui.weak("Опоры печати. После изменения положения модели постройте их заново.");
@@ -2699,6 +2728,11 @@ impl App {
             ))
             .color(palette.muted),
         );
+        if let Some(path) = animated_source {
+            if ui.button("Просмотр анимации…").clicked() {
+                self.motion = Some(motion::Motion::open(path, ui.ctx().clone()));
+            }
+        }
         ui.add_enabled_ui(enabled && !locked, |ui| self.position_fields(ui, id, pos));
         ui.add_enabled_ui(enabled && !locked, |ui| self.size_fields(ui, id, [w, d, h]));
         if let Some(face) = self.project.face.filter(|face| face.id == id) {
@@ -3625,7 +3659,7 @@ impl App {
                                 ui.image(egui::load::SizedTexture::new(logo.id(), [44., 44.]));
                             }
                             ui.label(
-                                RichText::new("Перетащите STL, OBJ или 3MF в окно")
+                                RichText::new("Перетащите 3D-модель или архив в окно")
                                     .color(palette.muted),
                             );
                             ui.add_space(6.);
@@ -3783,6 +3817,21 @@ impl App {
         {
             Some(marketplace::Action::Preview(entry, scale)) => {
                 self.start(Job::CatalogPreview { entry, scale }, JobMode::Catalog);
+            }
+            Some(marketplace::Action::Import) => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Модели для импорта", import::FILE_FORMATS)
+                    .add_filter("Архив модели", &["zip"])
+                    .pick_file()
+                {
+                    self.open(path);
+                    self.market.open = false;
+                }
+            }
+            #[cfg(windows)]
+            Some(marketplace::Action::ImportPath(path)) => {
+                self.open(path);
+                self.market.open = false;
             }
             Some(marketplace::Action::Add) => {
                 let Some((catalog, _)) = &self.market.model else {
@@ -3960,17 +4009,15 @@ impl App {
         if let Some((path, mut scale, mut center)) = self.import.take() {
             let mut open = true;
             let mut go = false;
-            let mf = path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("3mf"));
+            let has_units = import::has_units(&path);
             egui::Window::new("Импорт модели")
                 .open(&mut open)
                 .collapsible(false)
                 .anchor(Align2::CENTER_CENTER, [0., 0.])
                 .show(ctx, |ui| {
                     ui.label(path.display().to_string());
-                    if mf {
-                        ui.label("Единицы и расположение берутся из файла 3MF.");
+                    if has_units {
+                        ui.label("Единицы и расположение берутся из формата модели.");
                     } else {
                         ui.label("В формате нет единиц. Укажите единицы исходного файла.");
                         ui.horizontal(|ui| {
@@ -3984,6 +4031,10 @@ impl App {
                     ui.checkbox(&mut center, "Центрировать по X/Y и поставить на сетку");
                     if ui.button("Импортировать").clicked() {
                         go = true;
+                    }
+                    if import::can_animate(&path) && ui.button("Просмотр анимации…").clicked()
+                    {
+                        self.motion = Some(motion::Motion::open(path.clone(), ctx.clone()));
                     }
                 });
             if go {
@@ -4176,7 +4227,11 @@ impl App {
                 ui.label("STL — бинарные и текстовые сетки, единицы задаются при импорте.");
                 ui.label("OBJ — сетки, группы объектов и имена, единицы задаются при импорте.");
                 ui.label("3MF — сетки, сборки, имена, единицы, расположение и базовые цвета объектов.");
-                ui.label("Экспорт: бинарный STL или 3MF. Проект .thod3d хранит дерево, редактируемые параметры и сетки.");
+                ui.label("glTF и GLB — геометрия, базовые материалы и текстуры, клипы с деформацией меша.");
+                ui.label("FBX — иерархия, геометрия, клипы и слои анимации.");
+                ui.label("USD и USDZ — полигоны, иерархия, единицы и начальная поза.");
+                ui.label("PLY — полигональные сетки. ESX из Polycam — стены, проёмы и полы.");
+                ui.label("Экспорт проекта — STL, OBJ или 3MF. Панель сканирования добавляет GLB, glTF и текстурированный PLY.");
             });
         }
     }
@@ -4407,6 +4462,27 @@ impl eframe::App for App {
         self.dialogs(ctx);
         self.operation_panels(ctx, palette, enabled);
         self.market_panel(ctx, palette, enabled);
+        if let Some(path) = self.scanner.show(
+            ctx,
+            palette,
+            enabled && self.active.is_none(),
+            self.renderer.as_ref(),
+        ) {
+            self.start(
+                Job::Import {
+                    project: self.project.clone(),
+                    path,
+                    scale: 1.,
+                    center: true,
+                },
+                JobMode::Edit,
+            );
+        }
+        if let Some(motion) = &mut self.motion {
+            if !motion.show(ctx, palette, self.renderer.as_ref()) {
+                self.motion = None;
+            }
+        }
         let calls = if enabled
             && (self.hole_mode || self.knife.is_some())
             && (self.live_edit.visible || self.live_edit.commit)

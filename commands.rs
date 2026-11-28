@@ -117,6 +117,7 @@ impl Project {
             mesh: Default::default(),
             group: None,
             color: None,
+            texture: None,
             base: None,
             source: None,
             holes: Vec::new(),

@@ -1,0 +1,33 @@
+:root { color-scheme: dark; font-family: system-ui, sans-serif; background: #101520; color: #edf2fb; }
+* { box-sizing: border-box; }
+body { margin: 0; }
+main { width: min(100%, 37rem); margin: auto; padding: max(16px, env(safe-area-inset-top)) 16px max(28px, env(safe-area-inset-bottom)); }
+header { padding: 8px 2px 16px; }
+header p { color: #8bb9ff; font-weight: 650; margin: 0; }
+h1 { font-size: 1.65rem; margin: 5px 0; }
+h2 { font-size: 1.02rem; margin: 0; }
+section, details { background: #1a2434; padding: 14px; border-radius: 16px; margin-bottom: 12px; }
+p, output { line-height: 1.42; color: #c5d1e4; }
+p { margin: 8px 0; }
+output { display: block; }
+.camera { padding: 0; overflow: hidden; }
+.camera p { padding: 0 14px; }
+video { width: 100%; max-height: 48vh; object-fit: contain; background: #090d14; }
+label { display: block; font-weight: 600; }
+select, button, .file { min-height: 44px; font: inherit; padding: 9px 11px; background: #283a53; color: inherit; border: 1px solid #465f7e; border-radius: 10px; }
+select { display: block; width: 100%; margin: 5px 0 8px; }
+button, .file { cursor: pointer; }
+button:disabled { opacity: .5; cursor: default; }
+button[aria-pressed="true"], .finish { background: #91bfff; color: #0d2038; font-weight: 700; }
+button:focus-visible, select:focus-visible, .file:focus-within { outline: 2px solid #e3ecfa; outline-offset: 2px; }
+.actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0; }
+.file { flex: 1 1 auto; position: relative; text-align: center; }
+.file input { opacity: 0; width: 100%; height: 100%; position: absolute; inset: 0; cursor: pointer; }
+.angles { display: grid; grid-template-columns: repeat(12, 1fr); gap: 4px; }
+.angles span { height: 9px; border-radius: 10px; background: #3c4c63; }
+.angles .hit { background: #8ab6fd; }
+.thumbs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin: 10px 0; }
+.thumbs img { width: 100%; height: 63px; object-fit: cover; border-radius: 8px; }
+.thumbs button { width: 100%; padding: 3px; min-height: 35px; }
+.finish { width: 100%; }
+[hidden] { display: none !important; }

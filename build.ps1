@@ -58,6 +58,11 @@ foreach ($name in @('msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll')) {
 }
 Copy-Item -LiteralPath $manifest -Destination $stage
 Copy-Item -LiteralPath (Join-Path $meta.target_directory "$target/release/thod3d.exe") -Destination (Join-Path $stage 'app')
+$loader = Get-ChildItem -LiteralPath (Join-Path $meta.target_directory "$target/release/build") -Recurse -File -Filter 'WebView2Loader.dll' |
+    Where-Object { $_.Directory.Name -eq 'x64' -and $_.FullName -match '[/\\]webview2-com-sys[-/\\]' } |
+    Sort-Object LastWriteTime -Descending | Select-Object -First 1
+if (-not $loader) { throw 'В сборке отсутствует WebView2Loader.dll для окна маркета' }
+Copy-Item -LiteralPath $loader.FullName -Destination (Join-Path $stage 'app')
 # MinGW builds Manifold with libstdc++ and libgcc. Copy only the runtime dependencies
 # of the built executable and their dependencies.
 $gcc = (Get-Command gcc).Source

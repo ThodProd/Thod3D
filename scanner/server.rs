@@ -1,0 +1,418 @@
+use anyhow::{bail, ensure, Context, Result};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{Read, Write},
+    net::{Ipv4Addr, SocketAddrV4},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
+use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
+
+const MAX_FRAME: usize = 16 * 1024 * 1024;
+const MAX_FRAMES: usize = 600;
+const MAX_BYTES: u64 = 3 * 1024 * 1024 * 1024;
+
+#[derive(Serialize, Clone)]
+pub(super) struct Photo {
+    pub id: String,
+    pub bytes: usize,
+    pub digest: String,
+    pub mime: &'static str,
+}
+
+#[derive(Default, Serialize)]
+pub(super) struct State {
+    pub device: String,
+    pub mode: String,
+    pub photos: BTreeMap<String, Photo>,
+    pub bytes: u64,
+    pub finished: bool,
+    pub pending: usize,
+}
+
+pub(super) struct Tls {
+    pub domain: String,
+    pub cert: Vec<u8>,
+    pub key: Vec<u8>,
+}
+
+pub(super) struct Session {
+    pub address: String,
+    pub folder: PathBuf,
+    pub state: Arc<Mutex<State>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
+
+pub(super) fn addresses() -> Vec<Ipv4Addr> {
+    let mut values = if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|iface| match iface.ip() {
+            std::net::IpAddr::V4(ip)
+                if (ip.is_private() || ip.is_link_local()) && !ip.is_loopback() =>
+            {
+                Some(ip)
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    values.sort_by_key(|ip| (ip.octets()[0] != 192, ip.is_link_local(), *ip));
+    values.dedup();
+    values
+}
+
+impl Session {
+    pub fn start(ip: Ipv4Addr, tls: Option<Tls>, ctx: eframe::egui::Context) -> Result<Self> {
+        let mut random = [0u8; 20];
+        getrandom::fill(&mut random)
+            .map_err(|err| anyhow::anyhow!("Не удалось создать токен сессии: {err}"))?;
+        let token = random
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        let folder = crate::project_file::data_dir()
+            .join("scan")
+            .join(&token[..20]);
+        let photos = folder.join("photos");
+        fs::create_dir_all(&photos)?;
+        let bind = SocketAddrV4::new(ip, 0);
+        let (server, origin) = if let Some(tls) = tls {
+            ensure!(
+                !tls.domain.is_empty()
+                    && tls
+                        .domain
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b".-".contains(&c)),
+                "Введите имя хоста, указанное в доверенном сертификате"
+            );
+            let config = tiny_http::SslConfig {
+                certificate: tls.cert,
+                private_key: tls.key,
+            };
+            (
+                Server::https(bind, config)
+                    .map_err(|e| anyhow::anyhow!("Не удалось запустить HTTPS: {e}"))?,
+                format!("https://{}", tls.domain),
+            )
+        } else {
+            (
+                Server::http(bind)
+                    .map_err(|e| anyhow::anyhow!("Не удалось запустить локальный сервер: {e}"))?,
+                format!("http://{ip}"),
+            )
+        };
+        let port = server
+            .server_addr()
+            .to_ip()
+            .context("Нет IPv4-адреса сессии")?
+            .port();
+        let prefix = format!("/s/{token}/");
+        let address = format!("{origin}:{port}{prefix}");
+        let state = Arc::new(Mutex::new(State::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let shared = state.clone();
+        let exit = stop.clone();
+        std::thread::spawn(move || {
+            while !exit.load(Ordering::Acquire) {
+                let request = match server.recv_timeout(Duration::from_millis(200)) {
+                    Ok(Some(request)) => request,
+                    Ok(None) => continue,
+                    Err(_) => break,
+                };
+                respond(request, &prefix, &photos, &shared);
+                ctx.request_repaint();
+            }
+        });
+        Ok(Self {
+            address,
+            folder,
+            state,
+            stop,
+        })
+    }
+}
+
+fn respond(mut request: Request, prefix: &str, folder: &Path, shared: &Mutex<State>) {
+    let path = request.url().split('?').next().unwrap_or_default();
+    let Some(route) = path.strip_prefix(prefix).map(str::to_owned) else {
+        let _ = request.respond(Response::from_string("Сессия недоступна").with_status_code(404));
+        return;
+    };
+    let response = match (request.method(), route.as_str()) {
+        (&Method::Get, "") => payload(
+            200,
+            "text/html; charset=utf-8",
+            include_bytes!("mobile.html").to_vec(),
+        ),
+        (&Method::Get, "app.js") => payload(
+            200,
+            "text/javascript; charset=utf-8",
+            include_bytes!("mobile.js").to_vec(),
+        ),
+        (&Method::Get, "style.css") => payload(
+            200,
+            "text/css; charset=utf-8",
+            include_bytes!("mobile.css").to_vec(),
+        ),
+        (&Method::Get, "status") => {
+            let mut state = shared.lock().unwrap();
+            if let Some(header) = request
+                .headers()
+                .iter()
+                .find(|h| h.field.equiv("User-Agent"))
+            {
+                state.device = header.value.as_str().chars().take(180).collect();
+            }
+            json(200, &*state)
+        }
+        (&Method::Post, "finish") => {
+            let mut state = shared.lock().unwrap();
+            if state.photos.len() < 12 {
+                message(422, "Для реконструкции нужно хотя бы 12 разных кадров")
+            } else {
+                state.finished = true;
+                json(200, &*state)
+            }
+        }
+        (&Method::Post, "resume") => {
+            let mut state = shared.lock().unwrap();
+            state.finished = false;
+            json(200, &*state)
+        }
+        (&Method::Post, route) if route.starts_with("frame/") => {
+            let id = &route[6..];
+            match receive_photo(&mut request, folder, shared, id) {
+                Ok(photo) => json(200, &photo),
+                Err(error) => message(422, &format!("{error:#}")),
+            }
+        }
+        (&Method::Delete, route) if route.starts_with("frame/") && valid_id(&route[6..]) => {
+            let id = &route[6..];
+            let mut state = shared.lock().unwrap();
+            if state.finished {
+                message(409, "Сначала продолжите съёмку")
+            } else if let Some(photo) = state.photos.get(id) {
+                match fs::remove_file(photo_path(folder, id, photo.mime)) {
+                    Ok(()) => {
+                        let photo = state.photos.remove(id).unwrap();
+                        state.bytes -= photo.bytes as u64;
+                        json(200, &*state)
+                    }
+                    Err(e) => message(500, &format!("Не удалось удалить кадр: {e}")),
+                }
+            } else {
+                json(200, &*state)
+            }
+        }
+        (&Method::Get, route) if route.starts_with("frame/") && valid_id(&route[6..]) => {
+            let state = shared.lock().unwrap();
+            state
+                .photos
+                .get(&route[6..])
+                .and_then(|p| {
+                    fs::read(photo_path(folder, &p.id, p.mime))
+                        .ok()
+                        .map(|bytes| payload(200, p.mime, bytes))
+                })
+                .unwrap_or_else(|| message(404, "Кадр не найден"))
+        }
+        (&Method::Get, route) if route.starts_with("thumb/") && valid_id(&route[6..]) => {
+            let photo = shared.lock().unwrap().photos.get(&route[6..]).cloned();
+            photo
+                .and_then(|photo| thumbnail(folder, &photo).ok())
+                .map_or_else(
+                    || message(404, "Миниатюра недоступна"),
+                    |bytes| payload(200, "image/jpeg", bytes),
+                )
+        }
+        _ => message(404, "Страница не найдена"),
+    };
+    let _ = request.respond(response);
+}
+
+fn valid_id(id: &str) -> bool {
+    (8..=48).contains(&id.len()) && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+}
+
+fn photo_path(folder: &Path, id: &str, mime: &str) -> PathBuf {
+    folder.join(format!(
+        "{id}.{}",
+        if mime == "image/jpeg" { "jpg" } else { "png" }
+    ))
+}
+
+fn thumbnail(folder: &Path, photo: &Photo) -> Result<Vec<u8>> {
+    let cache = folder
+        .parent()
+        .context("Нет папки сессии")?
+        .join("thumbnails");
+    let reduced = cache.join(format!("{}.jpg", photo.id));
+    if let Ok(image) = fs::read(&reduced) {
+        return Ok(image);
+    }
+    let mut reader = image::ImageReader::open(photo_path(folder, &photo.id, photo.mime))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(12_000);
+    limits.max_image_height = Some(12_000);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    let image = reader.decode()?.thumbnail(200, 160);
+    let mut encoded = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, 80).encode_image(&image)?;
+    fs::create_dir_all(&cache)?;
+    fs::write(reduced, &encoded)?;
+    Ok(encoded)
+}
+
+fn receive_photo(
+    request: &mut Request,
+    folder: &Path,
+    shared: &Mutex<State>,
+    id: &str,
+) -> Result<Photo> {
+    ensure!(valid_id(id), "Недопустимый номер кадра");
+    let length = request.body_length().context("Неизвестный размер кадра")?;
+    ensure!(
+        (20..=MAX_FRAME).contains(&length),
+        "Размер кадра должен быть от 20 байт до 16 МиБ"
+    );
+    let header = |name: &'static str| {
+        request
+            .headers()
+            .iter()
+            .find(|h| h.field.equiv(name))
+            .map(|h| h.value.as_str().to_owned())
+    };
+    let expected = header("X-Photo-Sha256");
+    let mode = header("X-Scan-Mode");
+    {
+        let mut state = shared.lock().unwrap();
+        ensure!(!state.finished, "Съёмка завершена");
+        state.pending += 1;
+    }
+    let frame = (|| {
+        let mut bytes = Vec::with_capacity(length);
+        request
+            .as_reader()
+            .take((length + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        ensure!(bytes.len() == length, "Кадр передан не полностью");
+        let format = image::guess_format(&bytes).context("Кадр должен быть в JPEG или PNG")?;
+        let mime = match format {
+            image::ImageFormat::Jpeg => "image/jpeg",
+            image::ImageFormat::Png => "image/png",
+            _ => bail!("Поддерживаются фотографии JPEG и PNG"),
+        };
+        let image = image::ImageReader::with_format(std::io::Cursor::new(&bytes), format);
+        let (w, h) = image.into_dimensions()?;
+        ensure!(
+            w >= 128 && h >= 128 && w <= 12_000 && h <= 12_000,
+            "Размеры кадра вне диапазона"
+        );
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        if let Some(expected) = expected {
+            ensure!(expected == digest, "Контрольная сумма кадра не совпала");
+        }
+        let mut state = shared.lock().unwrap();
+        if let Some(photo) = state.photos.get(id) {
+            ensure!(photo.digest == digest, "Номер кадра уже занят");
+            return Ok(photo.clone());
+        }
+        if let Some(photo) = state.photos.values().find(|photo| photo.digest == digest) {
+            return Ok(photo.clone());
+        }
+        ensure!(
+            state.photos.len() < MAX_FRAMES && state.bytes + length as u64 <= MAX_BYTES,
+            "Достигнут лимит фото сессии"
+        );
+        let path = photo_path(folder, id, mime);
+        let mut temp = tempfile::NamedTempFile::new_in(folder)?;
+        temp.write_all(&bytes)?;
+        temp.persist_noclobber(path)?;
+        let photo = Photo {
+            id: id.into(),
+            digest,
+            bytes: length,
+            mime,
+        };
+        state.photos.insert(id.into(), photo.clone());
+        state.bytes += length as u64;
+        if let Some(mode) = mode {
+            state.mode = mode.chars().take(48).collect();
+        }
+        Ok(photo)
+    })();
+    shared.lock().unwrap().pending -= 1;
+    frame
+}
+
+type Reply = Response<std::io::Cursor<Vec<u8>>>;
+
+fn json(code: u16, value: &impl Serialize) -> Reply {
+    payload(
+        code,
+        "application/json; charset=utf-8",
+        serde_json::to_vec(value).unwrap_or_default(),
+    )
+}
+
+fn message(code: u16, text: &str) -> Reply {
+    json(code, &serde_json::json!({"message": text}))
+}
+
+fn payload(code: u16, kind: &str, bytes: Vec<u8>) -> Reply {
+    let header = |name, value| Header::from_bytes(name, value).unwrap();
+    Response::from_data(bytes).with_status_code(StatusCode(code))
+        .with_header(header("Content-Type", kind))
+        .with_header(header("Cache-Control", "no-store"))
+        .with_header(header("Referrer-Policy", "no-referrer"))
+        .with_header(header("X-Content-Type-Options", "nosniff"))
+        .with_header(header("Content-Security-Policy", "default-src 'self'; img-src 'self' blob:; media-src 'self' blob:; frame-ancestors 'none'"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::ImageEncoder;
+
+    #[test]
+    fn mobile_session_discards_corrupt_and_duplicate_uploads() -> Result<()> {
+        let session = Session::start(Ipv4Addr::LOCALHOST, None, eframe::egui::Context::default())?;
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png).write_image(
+            &vec![128; 128 * 128 * 3],
+            128,
+            128,
+            image::ExtendedColorType::Rgb8,
+        )?;
+        let digest = format!("{:x}", Sha256::digest(&png));
+        let call = |id: &str, hash: &str| {
+            ureq::post(format!("{}frame/{id}", session.address))
+                .header("Content-Type", "image/png")
+                .header("X-Photo-Sha256", hash)
+                .send(png.as_slice())
+        };
+        assert!(call("bad-photo", "invalid").is_err());
+        assert!(call("first-photo", &digest)?.status().is_success());
+        assert!(call("retry-photo", &digest)?.status().is_success());
+        let state = session.state.lock().unwrap();
+        assert_eq!(state.photos.len(), 1);
+        assert!(state.photos.contains_key("first-photo"));
+        assert_eq!(state.bytes, png.len() as u64);
+        assert!(session.folder.join("photos/first-photo.png").is_file());
+        Ok(())
+    }
+}
