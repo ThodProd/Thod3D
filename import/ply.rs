@@ -60,6 +60,27 @@ pub(super) fn read(project: &mut Project, path: &Path, name: &str, scale: f32) -
                 .map(Arc::new)
         });
     let data = parser.read_payload(&mut stream, &header)?;
+    let vertex_colors = texture
+        .is_none()
+        .then(|| {
+            data.get("vertex")?
+                .iter()
+                .map(|point| {
+                    let channel = |short, full| match point.get(full).or_else(|| point.get(short)) {
+                        Some(Property::UChar(value)) => Some(*value),
+                        Some(Property::UShort(value)) => Some((value >> 8) as u8),
+                        Some(Property::Float(value)) => Some((value.clamp(0., 1.) * 255.) as u8),
+                        _ => None,
+                    };
+                    Some([
+                        channel("r", "red")?,
+                        channel("g", "green")?,
+                        channel("b", "blue")?,
+                    ])
+                })
+                .collect::<Option<Vec<_>>>()
+        })
+        .flatten();
     let vertices = data
         .get("vertex")
         .context("Нет вершин PLY")?
@@ -76,6 +97,7 @@ pub(super) fn read(project: &mut Project, path: &Path, name: &str, scale: f32) -
         .collect::<Result<Vec<V3>>>()?;
     let mut tris = Vec::new();
     let mut uvs = Vec::new();
+    let mut face_colors = Vec::new();
     for face in data
         .get("face")
         .context("PLY содержит только облако точек")?
@@ -94,8 +116,8 @@ pub(super) fn read(project: &mut Project, path: &Path, name: &str, scale: f32) -
             continue;
         }
         let polygon = indices
-            .into_iter()
-            .map(|i| vertices.get(i).copied().context("Индекс PLY вне диапазона"))
+            .iter()
+            .map(|&i| vertices.get(i).copied().context("Индекс PLY вне диапазона"))
             .collect::<Result<Vec<_>>>()?;
         let triangles = super::triangulate_face(&polygon)?;
         if texture.is_some() {
@@ -119,6 +141,13 @@ pub(super) fn read(project: &mut Project, path: &Path, name: &str, scale: f32) -
                 }));
             }
         }
+        if let Some(colors) = &vertex_colors {
+            for face in &triangles {
+                face_colors.push(face.map(|point| {
+                    colors[indices[polygon.iter().position(|p| *p == point).unwrap_or(0)]]
+                }));
+            }
+        }
         tris.extend(triangles);
         ensure!(tris.len() <= 2_000_000, "Слишком много треугольников PLY");
     }
@@ -126,6 +155,9 @@ pub(super) fn read(project: &mut Project, path: &Path, name: &str, scale: f32) -
     if let Some(image) = texture.filter(|_| !uvs.is_empty()) {
         project.parts.last_mut().unwrap().texture =
             Some(Arc::new(TextureMap { image, faces: uvs }));
+    }
+    if vertex_colors.is_some() {
+        project.parts.last_mut().unwrap().face_colors = Some(Arc::new(face_colors));
     }
     Ok(())
 }

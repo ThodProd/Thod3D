@@ -38,7 +38,7 @@ struct Channel {
 }
 
 impl GltfScene {
-    pub fn load(path: &Path) -> Result<Self> {
+    pub fn load(path: &Path, textures: &super::super::TextureSources) -> Result<Self> {
         let file = gltf::Gltf::open(path).context("Не удалось прочитать glTF/GLB")?;
         let base = fs::canonicalize(
             path.parent()
@@ -140,7 +140,27 @@ impl GltfScene {
             if images[image.index()].is_some() {
                 continue;
             }
-            if let Ok(texture) = read_texture(image.clone(), &base, &buffers) {
+            let native = format!("gltf_embedded_{}", image.index());
+            let key = match image.source() {
+                gltf::image::Source::Uri { uri, .. } if !uri.starts_with("data:") => uri,
+                _ => image.name().unwrap_or(&native),
+            };
+            let override_texture = textures
+                .find(key)
+                .or_else(|| {
+                    textures
+                        .files
+                        .first()
+                        .filter(|_| {
+                            textures.files.len() == 1 && file.document.materials().len() == 1
+                        })
+                        .cloned()
+                })
+                .and_then(|path| super::super::texture_from_path(&path));
+            if let Ok(texture) = override_texture
+                .map(Ok)
+                .unwrap_or_else(|| read_texture(image.clone(), &base, &buffers))
+            {
                 texture_memory += texture.rgba.len();
                 ensure!(
                     texture_memory <= 384 * 1024 * 1024,
@@ -377,6 +397,18 @@ impl GltfScene {
                             .then_some((image.clone(), uvs))
                     });
                 let mut face_uvs = Vec::new();
+                let vertex_colors = reader
+                    .read_colors(0)
+                    .map(|colors| {
+                        colors
+                            .into_rgb_f32()
+                            .map(|rgb| {
+                                super::super::rgb(rgb.map(|v| v.clamp(0., 1.).powf(1. / 2.2)))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|colors| colors.len() == vertices.len());
+                let mut face_colors = Vec::new();
                 let flip_winding = world.determinant() < 0.;
                 let mut tris = Vec::new();
                 let mut add = |mut face: [u32; 3]| -> Result<()> {
@@ -395,6 +427,9 @@ impl GltfScene {
                     let points = [get(face[0])?, get(face[1])?, get(face[2])?];
                     if let Some((_, coordinates)) = &texture {
                         face_uvs.push(face.map(|index| coordinates[index as usize]));
+                    }
+                    if let Some(colors) = &vertex_colors {
+                        face_colors.push(face.map(|index| colors[index as usize]));
                     }
                     triangles += 1;
                     ensure!(triangles <= 2_000_000, "Слишком много треугольников glTF");
@@ -437,6 +472,9 @@ impl GltfScene {
                             image,
                             faces: face_uvs,
                         }));
+                    }
+                    if vertex_colors.is_some() {
+                        project.parts.last_mut().unwrap().face_colors = Some(Arc::new(face_colors));
                     }
                 }
             }

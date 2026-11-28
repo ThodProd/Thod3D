@@ -394,6 +394,8 @@ pub struct TextureMap {
     pub faces: Vec<[[f32; 2]; 3]>,
 }
 
+pub type FaceColors = Vec<[[u8; 3]; 3]>;
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Part {
     pub id: u32,
@@ -409,8 +411,12 @@ pub struct Part {
     pub color: Option<[u8; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub texture: Option<Arc<TextureMap>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face_colors: Option<Arc<FaceColors>>,
     #[serde(default)]
     pub source: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub texture_sources: Option<crate::import::TextureSources>,
     #[serde(default)]
     pub base: Option<Arc<Mesh>>,
     #[serde(default)]
@@ -431,6 +437,12 @@ impl Part {
         self.texture.as_ref().filter(|map| {
             map.faces.len() == self.mesh.tris.len() && self.holes.is_empty() && map.image.valid()
         })
+    }
+
+    pub fn render_face_colors(&self) -> Option<&Arc<FaceColors>> {
+        self.face_colors
+            .as_ref()
+            .filter(|colors| colors.len() == self.mesh.tris.len() && self.holes.is_empty())
     }
 
     pub fn rebuild(&mut self) -> anyhow::Result<()> {

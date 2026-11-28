@@ -216,7 +216,7 @@ struct App {
     queued_files: VecDeque<Call>,
     plan_text: Option<String>,
     export: Option<(Call, String)>,
-    import: Option<(PathBuf, f32, bool)>,
+    import: Option<(PathBuf, f32, bool, import::TextureSources)>,
     file_info: bool,
     tool_windows: Vec<Tool>,
     moving: Option<(u32, V3)>,
@@ -432,7 +432,7 @@ impl App {
         {
             self.decide(Decision::Open(path));
         } else {
-            self.import = Some((path, 1., false));
+            self.import = Some((path, 1., false, import::TextureSources::default()));
         }
     }
     fn decide(&mut self, decision: Decision) {
@@ -2696,7 +2696,7 @@ impl App {
             .source
             .as_ref()
             .filter(|path| import::can_animate(path))
-            .cloned();
+            .map(|path| (path.clone(), p.texture_sources.clone().unwrap_or_default()));
         ui.label(RichText::new(&p.name).strong().size(17.));
         if !p.support_for.is_empty() {
             ui.weak("Опоры печати. После изменения положения модели постройте их заново.");
@@ -2728,9 +2728,9 @@ impl App {
             ))
             .color(palette.muted),
         );
-        if let Some(path) = animated_source {
+        if let Some((path, textures)) = animated_source {
             if ui.button("Просмотр анимации…").clicked() {
-                self.motion = Some(motion::Motion::open(path, ui.ctx().clone()));
+                self.motion = Some(motion::Motion::open(path, textures, ui.ctx().clone()));
             }
         }
         ui.add_enabled_ui(enabled && !locked, |ui| self.position_fields(ui, id, pos));
@@ -4006,7 +4006,7 @@ impl App {
                 self.tool_windows.push(tool);
             }
         }
-        if let Some((path, mut scale, mut center)) = self.import.take() {
+        if let Some((path, mut scale, mut center, mut textures)) = self.import.take() {
             let mut open = true;
             let mut go = false;
             let has_units = import::has_units(&path);
@@ -4029,12 +4029,47 @@ impl App {
                         });
                     }
                     ui.checkbox(&mut center, "Центрировать по X/Y и поставить на сетку");
+                    if matches!(
+                        import::extension(&path).as_str(),
+                        "obj" | "glb" | "gltf" | "fbx" | "usd" | "usdz" | "usda" | "usdc" | "zip"
+                    ) {
+                        ui.label("Внешние текстуры");
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Папка текстур…").clicked() {
+                                if let Some(directory) = rfd::FileDialog::new().pick_folder() {
+                                    textures.directory = Some(directory);
+                                }
+                            }
+                            if ui.button("Файлы текстур…").clicked() {
+                                if let Some(files) = rfd::FileDialog::new()
+                                    .add_filter("Текстуры", &["png", "jpeg", "jpg"])
+                                    .pick_files()
+                                {
+                                    textures.files = files;
+                                }
+                            }
+                            if !textures.is_empty() && ui.button("Сбросить").clicked() {
+                                textures = import::TextureSources::default();
+                            }
+                        });
+                        if let Some(directory) = &textures.directory {
+                            ui.add(egui::Label::new(directory.display().to_string()).truncate())
+                                .on_hover_text(directory.display().to_string());
+                        }
+                        if !textures.files.is_empty() {
+                            ui.weak(format!("Выбрано файлов: {}", textures.files.len()));
+                        }
+                    }
                     if ui.button("Импортировать").clicked() {
                         go = true;
                     }
                     if import::can_animate(&path) && ui.button("Просмотр анимации…").clicked()
                     {
-                        self.motion = Some(motion::Motion::open(path.clone(), ctx.clone()));
+                        self.motion = Some(motion::Motion::open(
+                            path.clone(),
+                            textures.clone(),
+                            ctx.clone(),
+                        ));
                     }
                 });
             if go {
@@ -4044,11 +4079,12 @@ impl App {
                         path,
                         scale,
                         center,
+                        textures,
                     },
                     JobMode::Edit,
                 );
             } else if open {
-                self.import = Some((path, scale, center));
+                self.import = Some((path, scale, center, textures));
             }
         }
         if let Some((call, notes)) = self.export.take() {
@@ -4229,7 +4265,7 @@ impl App {
                 ui.label("3MF — сетки, сборки, имена, единицы, расположение и базовые цвета объектов.");
                 ui.label("glTF и GLB — геометрия, базовые материалы и текстуры, клипы с деформацией меша.");
                 ui.label("FBX — иерархия, геометрия, клипы и слои анимации.");
-                ui.label("USD и USDZ — полигоны, иерархия, единицы и начальная поза.");
+                ui.label("USD и USDZ — полигоны, базовые текстуры, иерархия и скелетные клипы.");
                 ui.label("PLY — полигональные сетки. ESX из Polycam — стены, проёмы и полы.");
                 ui.label("Экспорт проекта — STL, OBJ или 3MF. Панель сканирования добавляет GLB, glTF и текстурированный PLY.");
             });
@@ -4474,6 +4510,7 @@ impl eframe::App for App {
                     path,
                     scale: 1.,
                     center: true,
+                    textures: import::TextureSources::default(),
                 },
                 JobMode::Edit,
             );

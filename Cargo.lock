@@ -2953,6 +2953,7 @@ version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bb4814d6ad33935128eb8e28027ccbdcabd5343768d0a80b712988cf7f56e9af"
 dependencies = [
+ "bitflags 2.13.2",
  "derive_more",
  "openusd",
  "openusd-build",
@@ -4194,7 +4195,7 @@ dependencies = [
 
 [[package]]
 name = "thod3d"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

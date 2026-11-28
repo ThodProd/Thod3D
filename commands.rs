@@ -118,8 +118,10 @@ impl Project {
             group: None,
             color: None,
             texture: None,
+            face_colors: None,
             base: None,
             source: None,
+            texture_sources: None,
             holes: Vec::new(),
             edge_finishes: Vec::new(),
             support_for: Vec::new(),
@@ -397,7 +399,7 @@ args!(PinMeasurement {
 });
 args!(UnitsArgs { units: Units });
 args!(Target { point: Option<V3> });
-args!(Import {path:PathBuf,scale:Option<f32>,center:Option<bool>});
+args!(Import {path:PathBuf,scale:Option<f32>,center:Option<bool>,textures:Option<import::TextureSources>});
 args!(Export {path:PathBuf,ids:Option<Vec<u32>>,format:Option<String>,separate:Option<bool>,units:Option<Units>});
 
 pub fn registry() -> Vec<Command> {
@@ -872,7 +874,7 @@ pub fn registry() -> Vec<Command> {
         }),
         cmd!("import","Импортировать STL, OBJ или 3MF из указанного пользователем пути. scale задаёт число мм в единице STL и OBJ",Edit,Import,p,a,{
             let start = p.parts.len();
-            let note = import::import(p,&a.path,a.scale.unwrap_or(1.))?;
+            let note = import::import_with_textures(p,&a.path,a.scale.unwrap_or(1.),&a.textures.unwrap_or_default())?;
             p.face = None;
             if a.center.unwrap_or(false) {
                 let (lo,hi)=bounds_of(&p.parts[start..]).context("В файле нет деталей")?;

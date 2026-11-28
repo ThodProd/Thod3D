@@ -53,6 +53,8 @@ pub enum Job {
         path: PathBuf,
         scale: f32,
         center: bool,
+        #[serde(default)]
+        textures: crate::import::TextureSources,
     },
     Autosave {
         project: Project,
@@ -190,10 +192,11 @@ pub fn run(dir: &Path) -> Result<()> {
                 path,
                 scale,
                 center,
+                textures,
             } => {
                 let call = Call {
                     name: "import".into(),
-                    args: serde_json::json!({"path":path,"scale":scale,"center":center}),
+                    args: serde_json::json!({"path":path,"scale":scale,"center":center,"textures":textures}),
                 };
                 Ok(Output::Imported(
                     preview(project, &[call], &progress)?,
@@ -222,6 +225,7 @@ pub fn run(dir: &Path) -> Result<()> {
 pub struct Process {
     dir: tempfile::TempDir,
     child: Child,
+    reading: Option<std::sync::mpsc::Receiver<Result<Result<Output, String>>>>,
 }
 impl Process {
     pub fn start(job: Job) -> Result<Self> {
@@ -239,13 +243,29 @@ impl Process {
             .stdout(Stdio::null())
             .stderr(fs::File::create(dir.path().join("error.log"))?)
             .spawn()?;
-        Ok(Self { dir, child })
+        Ok(Self {
+            dir,
+            child,
+            reading: None,
+        })
     }
     pub fn progress(&self) -> String {
+        if self.reading.is_some() {
+            return "Загрузка результата…".into();
+        }
         fs::read_to_string(self.dir.path().join("progress.txt"))
             .unwrap_or_else(|_| "Подготовка…".into())
     }
     pub fn poll(&mut self) -> Result<Option<Result<Output, String>>> {
+        if let Some(reader) = &self.reading {
+            return match reader.try_recv() {
+                Ok(result) => result.map(Some),
+                Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    anyhow::bail!("Чтение результата прервалось")
+                }
+            };
+        }
         let Some(exit) = self.child.try_wait()? else {
             return Ok(None);
         };
@@ -256,9 +276,15 @@ impl Process {
             error()
         );
         let reader = BufReader::new(fs::File::open(self.dir.path().join("result.json"))?);
-        Ok(Some(serde_json::from_reader(reader).context(
-            "Не удалось прочитать результат рабочего процесса",
-        )?))
+        let (send, receive) = std::sync::mpsc::channel();
+        self.reading = Some(receive);
+        std::thread::spawn(move || {
+            let _ = send.send(
+                serde_json::from_reader(reader)
+                    .context("Не удалось прочитать результат рабочего процесса"),
+            );
+        });
+        Ok(None)
     }
 }
 impl Drop for Process {

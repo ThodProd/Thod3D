@@ -35,7 +35,11 @@ pub struct Motion {
 }
 
 impl Motion {
-    pub fn open(path: PathBuf, ctx: egui::Context) -> Self {
+    pub fn open(
+        path: PathBuf,
+        textures: crate::import::TextureSources,
+        ctx: egui::Context,
+    ) -> Self {
         let (send, receiver) = mpsc::channel();
         let (sender, requests) = mpsc::sync_channel::<Sample>(1);
         let label = path
@@ -61,7 +65,7 @@ impl Motion {
                 )?;
                 anyhow::Ok(project)
             };
-            let asset = match Asset::load(&path).and_then(|asset| {
+            let asset = match Asset::load_with_textures(&path, &textures).and_then(|asset| {
                 let project = build(&asset, None)?;
                 Ok((project, asset))
             }) {

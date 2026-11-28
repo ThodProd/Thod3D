@@ -1,6 +1,6 @@
 use crate::{
     commands::Project,
-    model::{normal, Mesh, TextureImage, TextureMap, V3},
+    model::{normal, FaceColors, Mesh, TextureImage, TextureMap, V3},
     scene::{self, Camera},
     theme::Theme,
 };
@@ -24,15 +24,25 @@ struct State {
     use_texture: glow::UniformLocation,
     sampler: glow::UniformLocation,
     selection: glow::UniformLocation,
-    buffers: HashMap<(usize, usize), (Arc<Mesh>, glow::Buffer, i32, u64)>,
+    use_colors: glow::UniformLocation,
+    buffers: HashMap<(usize, usize, usize), GeometryBuffer>,
     textures: HashMap<usize, (Arc<TextureImage>, glow::Texture, u64)>,
     frame: u64,
+}
+struct GeometryBuffer {
+    _mesh: Arc<Mesh>,
+    _texture: Option<Arc<TextureMap>>,
+    _colors: Option<Arc<FaceColors>>,
+    buffer: glow::Buffer,
+    vertices: i32,
+    recent: u64,
 }
 struct PartRender {
     mesh: Arc<Mesh>,
     position: V3,
     color: [f32; 3],
     texture: Option<Arc<TextureMap>>,
+    colors: Option<Arc<FaceColors>>,
     selected: bool,
     material: [f32; 3],
     highlight: Vec<std::ops::Range<usize>>,
@@ -41,20 +51,25 @@ const VERTEX: &str = "#version 330
 layout(location=0) in vec3 position;
 layout(location=1) in vec3 normal;
 layout(location=2) in vec2 textureCoordinate;
+layout(location=3) in vec3 vertexColor;
 uniform mat4 projection;
 uniform vec3 offset;
 out float light;
 out vec2 uv;
+out vec3 colorAtVertex;
 void main(){
     gl_Position=projection*vec4(position+offset,1.0);
     light=0.50+0.50*abs(dot(normal,vec3(-0.3,-0.45,0.84)));
     uv=textureCoordinate;
+    colorAtVertex=vertexColor;
 }";
 const FRAGMENT: &str = "#version 330
 in float light;
 in vec2 uv;
+in vec3 colorAtVertex;
 uniform vec3 tint;
 uniform bool useTexture;
+uniform bool useColors;
 uniform sampler2D albedo;
 uniform float selection;
 out vec4 color;
@@ -63,9 +78,10 @@ void main(){
     if (useTexture) {
         vec4 tex=texture(albedo,uv);
         if (tex.a < 0.01) discard;
-        base=mix(tex.rgb*tint,vec3(0.40,0.64,1.0),selection);
+        base*=tex.rgb;
     }
-    color=vec4(base*light,1.0);
+    if (useColors) base*=colorAtVertex;
+    color=vec4(mix(base,vec3(0.40,0.64,1.0),selection)*light,1.0);
 }";
 
 impl Renderer {
@@ -108,6 +124,7 @@ impl Renderer {
                 use_texture: uniform("useTexture")?,
                 sampler: uniform("albedo")?,
                 selection: uniform("selection")?,
+                use_colors: uniform("useColors")?,
                 buffers: HashMap::new(),
                 textures: HashMap::new(),
                 frame: 0,
@@ -161,6 +178,7 @@ impl Renderer {
                         .map_or(p.pos, |m| scene::add(p.pos, m.1)),
                     color: [color.r(), color.g(), color.b()].map(|v| f32::from(v) / 255.),
                     texture: p.render_texture().cloned(),
+                    colors: p.render_face_colors().cloned(),
                     selected: project.selection.contains(&p.id),
                     material: p.color.unwrap_or([255; 3]).map(|v| f32::from(v) / 255.),
                     highlight,
@@ -179,8 +197,8 @@ impl Renderer {
     pub fn destroy(&self, gl: &glow::Context) {
         let mut state = self.0.lock().unwrap();
         unsafe {
-            for (_, (_, buf, _, _)) in state.buffers.drain() {
-                gl.delete_buffer(buf);
+            for (_, mesh) in state.buffers.drain() {
+                gl.delete_buffer(mesh.buffer);
             }
             for (_, (_, texture, _)) in state.textures.drain() {
                 gl.delete_texture(texture);
@@ -212,20 +230,28 @@ impl State {
                     p.texture
                         .as_ref()
                         .map_or(0, |map| Arc::as_ptr(map) as usize),
+                    p.colors
+                        .as_ref()
+                        .map_or(0, |colors| Arc::as_ptr(colors) as usize),
                 );
-                let (_, buffer, count, recent) = self.buffers.entry(key).or_insert_with(|| {
+                let geometry = self.buffers.entry(key).or_insert_with(|| {
                     let buffer = gl.create_buffer().expect("scene buffer");
-                    let mut vertices = Vec::<f32>::with_capacity(p.mesh.tris.len() * 24);
+                    let mut vertices = Vec::<f32>::with_capacity(p.mesh.tris.len() * 33);
                     for (index, tri) in p.mesh.tris.iter().enumerate() {
                         let n = normal(tri);
                         let coordinates = p
                             .texture
                             .as_ref()
                             .map_or([[0.; 2]; 3], |map| map.faces[index]);
-                        for (v, uv) in tri.iter().zip(coordinates) {
+                        let colors = p
+                            .colors
+                            .as_ref()
+                            .map_or([[255; 3]; 3], |colors| colors[index]);
+                        for ((v, uv), color) in tri.iter().zip(coordinates).zip(colors) {
                             vertices.extend(v);
                             vertices.extend(n);
                             vertices.extend(uv);
+                            vertices.extend(color.map(|channel| f32::from(channel) / 255.));
                         }
                     }
                     gl.bind_buffer(glow::ARRAY_BUFFER, Some(buffer));
@@ -234,13 +260,20 @@ impl State {
                         bytemuck::cast_slice(&vertices),
                         glow::STATIC_DRAW,
                     );
-                    (p.mesh.clone(), buffer, (vertices.len() / 8) as i32, frame)
+                    GeometryBuffer {
+                        _mesh: p.mesh.clone(),
+                        _texture: p.texture.clone(),
+                        _colors: p.colors.clone(),
+                        buffer,
+                        vertices: (vertices.len() / 11) as i32,
+                        recent: frame,
+                    }
                 });
-                *recent = frame;
-                gl.bind_buffer(glow::ARRAY_BUFFER, Some(*buffer));
-                for (attr, size, offset) in [(0, 3, 0), (1, 3, 12), (2, 2, 24)] {
+                geometry.recent = frame;
+                gl.bind_buffer(glow::ARRAY_BUFFER, Some(geometry.buffer));
+                for (attr, size, offset) in [(0, 3, 0), (1, 3, 12), (2, 2, 24), (3, 3, 32)] {
                     gl.enable_vertex_attrib_array(attr);
-                    gl.vertex_attrib_pointer_f32(attr, size, glow::FLOAT, false, 32, offset);
+                    gl.vertex_attrib_pointer_f32(attr, size, glow::FLOAT, false, 44, offset);
                 }
                 gl.uniform_3_f32_slice(Some(&self.offset), &p.position);
                 if let Some(map) = &p.texture {
@@ -276,15 +309,25 @@ impl State {
                     *recent = frame;
                     gl.bind_texture(glow::TEXTURE_2D, Some(*texture));
                     gl.uniform_1_i32(Some(&self.use_texture), 1);
-                    gl.uniform_1_f32(Some(&self.selection), if p.selected { 0.25 } else { 0. });
-                    gl.uniform_3_f32_slice(Some(&self.tint), &p.material);
                 } else {
                     gl.uniform_1_i32(Some(&self.use_texture), 0);
+                }
+                let appearance = p.texture.is_some() || p.colors.is_some();
+                gl.uniform_1_i32(Some(&self.use_colors), i32::from(p.colors.is_some()));
+                gl.uniform_1_f32(
+                    Some(&self.selection),
+                    if p.selected && appearance { 0.25 } else { 0. },
+                );
+                if appearance {
+                    gl.uniform_3_f32_slice(Some(&self.tint), &p.material);
+                } else {
                     gl.uniform_3_f32_slice(Some(&self.tint), &p.color);
                 }
-                gl.draw_arrays(glow::TRIANGLES, 0, *count);
+                gl.draw_arrays(glow::TRIANGLES, 0, geometry.vertices);
                 if !p.highlight.is_empty() {
                     gl.uniform_1_i32(Some(&self.use_texture), 0);
+                    gl.uniform_1_i32(Some(&self.use_colors), 0);
+                    gl.uniform_1_f32(Some(&self.selection), 0.);
                     gl.uniform_3_f32_slice(Some(&self.tint), &[0.98, 0.72, 0.25]);
                     for range in &p.highlight {
                         gl.draw_arrays(
@@ -295,10 +338,10 @@ impl State {
                     }
                 }
             }
-            self.buffers.retain(|_, (_, buffer, _, recent)| {
-                let retain = frame.wrapping_sub(*recent) <= 2;
+            self.buffers.retain(|_, mesh| {
+                let retain = frame.wrapping_sub(mesh.recent) <= 2;
                 if !retain {
-                    gl.delete_buffer(*buffer);
+                    gl.delete_buffer(mesh.buffer);
                 }
                 retain
             });

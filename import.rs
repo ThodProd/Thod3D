@@ -7,10 +7,54 @@ use std::{collections::HashMap, fs, io::Read, path::Path};
 
 mod archive;
 mod esx;
+mod obj;
 mod ply;
 mod scene_formats;
 mod usd;
 pub use scene_formats::{Asset, Clip};
+
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct TextureSources {
+    pub directory: Option<std::path::PathBuf>,
+    #[serde(default)]
+    pub files: Vec<std::path::PathBuf>,
+}
+
+impl TextureSources {
+    pub fn is_empty(&self) -> bool {
+        self.directory.is_none() && self.files.is_empty()
+    }
+
+    fn find(&self, name: &str) -> Option<std::path::PathBuf> {
+        let decoded = urlencoding::decode(name).ok()?;
+        let path = Path::new(decoded.as_ref());
+        let filename = path.file_name()?.to_str()?;
+        let stem = path.file_stem()?.to_str()?;
+        let fits = |path: &Path| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(filename))
+                || path
+                    .file_stem()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case(stem))
+        };
+        if let Some(path) = self.files.iter().find(|path| fits(path)) {
+            return Some(path.clone());
+        }
+        let directory = fs::canonicalize(self.directory.as_ref()?).ok()?;
+        if let Some(path) = local_reference(&directory, &directory, path) {
+            return Some(path);
+        }
+        fs::read_dir(&directory)
+            .ok()?
+            .filter_map(std::result::Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| fits(path) && path.is_file())
+            .and_then(|path| fs::canonicalize(path).ok())
+            .filter(|path| path.starts_with(directory))
+    }
+}
 
 pub const FILE_FORMATS: &[&str] = &[
     "stl", "obj", "3mf", "glb", "gltf", "fbx", "usd", "usda", "usdc", "usdz", "esx", "ply",
@@ -32,11 +76,38 @@ pub fn is_model_file(path: &Path) -> bool {
 }
 
 pub fn can_animate(path: &Path) -> bool {
-    matches!(extension(path).as_str(), "glb" | "gltf" | "fbx")
+    matches!(
+        extension(path).as_str(),
+        "glb" | "gltf" | "fbx" | "usd" | "usda" | "usdc" | "usdz"
+    )
 }
 
 pub fn has_units(path: &Path) -> bool {
     !matches!(extension(path).as_str(), "stl" | "obj" | "ply")
+}
+
+fn local_reference(root: &Path, directory: &Path, path: &Path) -> Option<std::path::PathBuf> {
+    use std::path::Component;
+    if path.as_os_str().is_empty()
+        || path
+            .components()
+            .any(|part| matches!(part, Component::RootDir | Component::Prefix(_)))
+    {
+        return None;
+    }
+    let path = fs::canonicalize(directory.join(path)).ok()?;
+    (path.starts_with(root) && path.is_file()).then_some(path)
+}
+
+fn texture_from_path(path: &Path) -> Option<crate::model::TextureImage> {
+    if path.metadata().ok()?.len() > 64 * 1024 * 1024 {
+        return None;
+    }
+    crate::model::TextureImage::read(&fs::read(path).ok()?).ok()
+}
+
+fn rgb(color: [f32; 3]) -> [u8; 3] {
+    color.map(|v| (v.clamp(0., 1.) * 255.).round() as u8)
 }
 
 type Transform = [f32; 12];
@@ -102,6 +173,10 @@ fn color(resources: roxmltree::Node<'_, '_>, object: roxmltree::Node<'_, '_>) ->
         .unwrap_or("0")
         .parse::<usize>()
         .ok()?;
+    property_color(resources, id, index)
+}
+
+fn property_color(resources: roxmltree::Node<'_, '_>, id: &str, index: usize) -> Option<[u8; 3]> {
     let palette = resources
         .children()
         .find(|n| n.attribute("id") == Some(id))?;
@@ -204,6 +279,9 @@ impl Assembly<'_, '_> {
                 - matrix[3] * (matrix[1] * matrix[8] - matrix[2] * matrix[7])
                 + matrix[6] * (matrix[1] * matrix[5] - matrix[2] * matrix[4]);
             let mut tris = Vec::new();
+            let mut colors = Vec::new();
+            let default = color(model.resources, node);
+            let mut has_face_colors = false;
             for t in children(triangles, "triangle") {
                 let get = |key| -> Result<V3> {
                     vertices
@@ -212,12 +290,46 @@ impl Assembly<'_, '_> {
                         .context("Индекс вершины вне диапазона")
                 };
                 let mut tri = [get("v1")?, get("v2")?, get("v3")?];
+                let first = t
+                    .attribute("p1")
+                    .or_else(|| node.attribute("pindex"))
+                    .unwrap_or("0");
+                let colors_for_face = t
+                    .attribute("pid")
+                    .or_else(|| node.attribute("pid"))
+                    .filter(|_| t.attribute("p1").is_some() || t.attribute("pid").is_some())
+                    .map(|pid| {
+                        [
+                            first,
+                            t.attribute("p2").unwrap_or(first),
+                            t.attribute("p3").unwrap_or(first),
+                        ]
+                        .map(|index| {
+                            index
+                                .parse::<usize>()
+                                .ok()
+                                .and_then(|i| property_color(model.resources, pid, i))
+                        })
+                    });
+                let mut face_color = colors_for_face.unwrap_or([None; 3]);
+                has_face_colors |= face_color.iter().any(Option::is_some);
                 if determinant < 0. {
                     tri.swap(1, 2);
+                    face_color.swap(1, 2);
                 }
                 tris.push(tri);
+                colors.push(face_color.map(|color| color.or(default).unwrap_or([255; 3])));
             }
-            insert(p, name, Mesh { tris }, group, color(model.resources, node))?;
+            insert(
+                p,
+                name,
+                Mesh { tris },
+                group,
+                default.filter(|_| !has_face_colors),
+            )?;
+            if has_face_colors {
+                p.parts.last_mut().unwrap().face_colors = Some(std::sync::Arc::new(colors));
+            }
         } else {
             bail!("Объект 3MF не содержит сетку или компоненты");
         }
@@ -386,6 +498,15 @@ fn triangulate_face(points: &[V3]) -> Result<Vec<[V3; 3]>> {
 }
 
 pub fn import(p: &mut Project, path: &Path, unit_scale: f32) -> Result<String> {
+    import_with_textures(p, path, unit_scale, &TextureSources::default())
+}
+
+pub fn import_with_textures(
+    p: &mut Project,
+    path: &Path,
+    unit_scale: f32,
+    textures: &TextureSources,
+) -> Result<String> {
     ensure!(
         path.metadata()?.len() <= 256 * 1024 * 1024,
         "Файл превышает 256 МБ"
@@ -395,7 +516,7 @@ pub fn import(p: &mut Project, path: &Path, unit_scale: f32) -> Result<String> {
         "Масштаб единиц должен быть положительным"
     );
     if extension(path) == "zip" {
-        return import(p, &archive::unpack(path)?, unit_scale);
+        return import_with_textures(p, &archive::unpack(path)?, unit_scale, textures);
     }
     let name = path
         .file_stem()
@@ -406,53 +527,15 @@ pub fn import(p: &mut Project, path: &Path, unit_scale: f32) -> Result<String> {
         "3mf" => read_3mf(p, path)?,
         "esx" => esx::read(p, path, name)?,
         "ply" => ply::read(p, path, name, unit_scale)?,
-        "usd" | "usda" | "usdc" | "usdz" => usd::read(p, path, name)?,
-        "glb" | "gltf" | "fbx" => {
-            Asset::load(path)?.append(p, name, None, 0., &[])?;
+        "glb" | "gltf" | "fbx" | "usd" | "usda" | "usdc" | "usdz" => {
+            Asset::load_with_textures(path, textures)?.append(p, name, None, 0., &[])?;
         }
         "stl" => {
             let mut mesh = Mesh::read_stl(path)?;
             mesh.scale([unit_scale; 3]);
             insert(p, name, mesh, None, None)?;
         }
-        "obj" => {
-            let mut stream = std::io::BufReader::new(fs::File::open(path)?);
-            let (objects, _) = tobj::load_obj_buf(
-                &mut stream,
-                &tobj::LoadOptions {
-                    triangulate: true,
-                    single_index: true,
-                    ignore_points: true,
-                    ignore_lines: true,
-                    ..Default::default()
-                },
-                |_| Ok((Vec::new(), Default::default())),
-            )?;
-            let group = (objects.len() > 1).then(|| p.add_group(name, None));
-            for object in objects {
-                let vertices: Vec<_> = object
-                    .mesh
-                    .positions
-                    .chunks_exact(3)
-                    .map(|v| [v[0] * unit_scale, v[1] * unit_scale, v[2] * unit_scale])
-                    .collect();
-                let tris = object
-                    .mesh
-                    .indices
-                    .chunks_exact(3)
-                    .map(|t| {
-                        let get = |i| {
-                            vertices
-                                .get(i as usize)
-                                .copied()
-                                .context("Неверный индекс в OBJ")
-                        };
-                        Ok([get(t[0])?, get(t[1])?, get(t[2])?])
-                    })
-                    .collect::<Result<_>>()?;
-                insert(p, &object.name, Mesh { tris }, group, None)?;
-            }
-        }
+        "obj" => obj::read(p, path, name, unit_scale, textures)?,
         ext => bail!(
             "Формат .{ext} не поддерживается. Доступны {}",
             FILE_FORMATS.join(", ")
@@ -462,6 +545,7 @@ pub fn import(p: &mut Project, path: &Path, unit_scale: f32) -> Result<String> {
     let source = std::fs::canonicalize(path)?;
     for part in &mut p.parts[before..] {
         part.source = Some(source.clone());
+        part.texture_sources = (!textures.is_empty()).then(|| textures.clone());
     }
     p.selection = p.parts[before..].iter().map(|part| part.id).collect();
     Ok(format!(
@@ -602,6 +686,70 @@ def Xform "Root" {
                 > 20
         );
         assert!(project.groups.iter().any(|group| group.name == "Полы"));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "uses the external animated USDZ in THOD3D_TEST_USDZ"]
+    fn animated_usdz_preserves_textures_and_moves_skin() -> Result<()> {
+        let path = std::env::var_os("THOD3D_TEST_USDZ").context("Нет THOD3D_TEST_USDZ")?;
+        let asset = Asset::load(Path::new(&path))?;
+        let clips = asset.clips();
+        let clip = clips.first().context("В USDZ нет доступного клипа")?;
+        assert!((clip.duration - 22.6333).abs() < 0.1);
+        let mut first = Project::default();
+        let mut later = Project::default();
+        asset.append(&mut first, "USDZ", Some(0), 0., &[])?;
+        asset.append(&mut later, "USDZ", Some(0), 3., &[])?;
+        let textured = first
+            .parts
+            .iter()
+            .filter(|p| p.render_texture().is_some())
+            .count();
+        assert!(
+            textured >= 15,
+            "USDZ textured parts: {textured} of {}",
+            first.parts.len()
+        );
+        let changed = first
+            .parts
+            .iter()
+            .zip(&later.parts)
+            .filter(|(a, b)| {
+                a.mesh.tris.iter().zip(&b.mesh.tris).any(|(a, b)| {
+                    a.iter()
+                        .flatten()
+                        .zip(b.iter().flatten())
+                        .any(|(a, b)| (a - b).abs() > 0.01)
+                })
+            })
+            .count();
+        assert!(changed >= 10, "USDZ animated pieces: {changed}");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "uses the external large 2M-triangle GLB in THOD3D_TEST_LARGE_GLB"]
+    fn large_glb_import_keeps_embedded_color_and_accepts_texture_directory() -> Result<()> {
+        let path = std::path::PathBuf::from(
+            std::env::var_os("THOD3D_TEST_LARGE_GLB").context("Нет THOD3D_TEST_LARGE_GLB")?,
+        );
+        let directory = path
+            .parent()
+            .and_then(Path::parent)
+            .map(|p| p.join("textures"))
+            .context("Нет папки текстур")?;
+        assert!(directory.is_dir());
+        let sources = TextureSources {
+            directory: Some(directory),
+            files: Vec::new(),
+        };
+        assert!(sources.find("gltf_embedded_1").is_some());
+        let mut project = Project::default();
+        import_with_textures(&mut project, &path, 1., &sources)?;
+        assert_eq!(project.parts[0].mesh.tris.len(), 2_000_000);
+        assert!(project.parts[0].render_texture().is_some());
+        assert!(project.parts[0].texture_sources.is_some());
         Ok(())
     }
 }
