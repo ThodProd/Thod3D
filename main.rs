@@ -15,6 +15,8 @@ mod model;
 mod model_catalog;
 mod project_file;
 mod scene;
+#[cfg(windows)]
+mod shell;
 mod surface;
 #[cfg(test)]
 mod tests;
@@ -44,6 +46,14 @@ fn command(name: &str, args: Value) -> Call {
 fn main() -> eframe::Result {
     let mut args = std::env::args_os().skip(1);
     let mut path = args.next().map(PathBuf::from);
+    #[cfg(windows)]
+    if let Some(result) = path.as_deref().and_then(shell::run) {
+        if let Err(err) = result {
+            eprintln!("{err:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if path.as_deref() == Some(Path::new("--worker")) {
         let result = args
             .next()
@@ -123,6 +133,13 @@ struct Review {
     preview: Preview,
     plan: Option<ai::Plan>,
 }
+enum Refinement {
+    Plan(String),
+    Clarification {
+        original: String,
+        face: Option<commands::Face>,
+    },
+}
 struct Tool {
     name: String,
     title: String,
@@ -171,7 +188,7 @@ struct App {
     chat_open: bool,
     chat: Vec<(bool, String, Option<u32>)>,
     input: String,
-    refine: Option<String>,
+    refine: Option<Refinement>,
     filter: String,
     status: String,
     last_auto: Instant,
@@ -211,6 +228,7 @@ struct App {
     individual_surfaces: bool,
     viewport_rect: Option<egui::Rect>,
     knife: Option<surface::Knife>,
+    parked_knife: Option<surface::Knife>,
     context_face: Option<commands::Face>,
 }
 
@@ -282,6 +300,7 @@ impl App {
             individual_surfaces: false,
             viewport_rect: None,
             knife: None,
+            parked_knife: None,
             context_face: None,
         }
     }
@@ -304,6 +323,7 @@ impl App {
         self.live_edit.invalidate();
         self.extra_faces.clear();
         self.knife = None;
+        self.parked_knife = None;
         self.history.push(std::mem::replace(&mut self.project, p));
         if self.history.len() > 40 {
             self.history.remove(0);
@@ -315,6 +335,7 @@ impl App {
         self.live_edit.invalidate();
         self.extra_faces.clear();
         self.knife = None;
+        self.parked_knife = None;
         if let Some(p) = self.history.pop() {
             self.redo.push(std::mem::replace(&mut self.project, p));
             self.dirty = true;
@@ -324,6 +345,7 @@ impl App {
         self.live_edit.invalidate();
         self.extra_faces.clear();
         self.knife = None;
+        self.parked_knife = None;
         if let Some(p) = self.redo.pop() {
             self.history.push(std::mem::replace(&mut self.project, p));
             self.dirty = true;
@@ -341,6 +363,7 @@ impl App {
                         "select_part" | "select_face" | "set_bed_target"
                     ) {
                         self.extra_faces.clear();
+                        self.cut.placement = None;
                         self.live_edit.invalidate();
                     }
                     self.project = p;
@@ -469,10 +492,18 @@ impl App {
             return;
         };
         self.chat.push((true, input.clone(), None));
-        let prompt = self.refine.take().map_or_else(
-            || input.clone(),
-            |plan| format!("Уточни предыдущий план: {plan}\nНовые требования: {input}"),
-        );
+        let prompt = match self.refine.take() {
+            Some(Refinement::Plan(plan)) => {
+                format!("Уточни предыдущий план: {plan}\nНовые требования: {input}")
+            }
+            Some(Refinement::Clarification { original, face })
+                if face == self.project.face
+                    && !input.to_lowercase().starts_with("новый запрос") =>
+            {
+                format!("{original}\nУточнение: {input}")
+            }
+            _ => input,
+        };
         self.start(
             Job::Infer {
                 project: self.project.clone(),
@@ -555,6 +586,16 @@ impl App {
                             }
                         }
                         Ok(Some(Ok(Output::Inferred(plan, preview)))) => {
+                            if plan.commands.is_empty() && plan.message.contains('?') {
+                                if let Some((_, original, _)) =
+                                    self.chat.iter().rev().find(|(user, _, _)| *user)
+                                {
+                                    self.refine = Some(Refinement::Clarification {
+                                        original: original.clone(),
+                                        face: self.project.face,
+                                    });
+                                }
+                            }
                             let id = preview.project.selection.first().copied();
                             let message = format!("{}\n{}", plan.message, preview.notes.join("\n"));
                             self.chat.push((false, message, id));
@@ -768,6 +809,34 @@ impl App {
         {
             self.tool_windows.push(tool);
         }
+    }
+
+    fn open_edge_tool(&mut self, rounded: bool) {
+        let Some(face) = self.project.face else {
+            return;
+        };
+        let mut triangles = vec![face.triangle];
+        triangles.extend(
+            self.extra_faces
+                .iter()
+                .filter(|(extra, _, _)| extra.id == face.id)
+                .map(|(extra, _, _)| extra.triangle),
+        );
+        let size = self.project.part(face.id).map_or(1., |part| {
+            (part.mesh.size().into_iter().reduce(f32::min).unwrap_or(10.) * 0.1).min(1.)
+        });
+        self.show_tool(Tool {
+            name: "finish_edges".into(),
+            title: if rounded {
+                "Скругление рёбер"
+            } else {
+                "Фаска"
+            }
+            .into(),
+            args: json!({"id":face.id, "triangles":triangles, "size":size, "rounded":rounded}),
+            review: true,
+            pinned: false,
+        });
     }
 
     fn menu_tool(&mut self, ui: &mut egui::Ui, title: &str, name: &str, confirm: bool) {
@@ -1002,11 +1071,12 @@ impl App {
     }
 
     fn tools(&mut self, ui: &mut egui::Ui, palette: Theme, narrow: bool, enabled: bool) {
-        use chrome::icon_button;
-        ui.vertical_centered(|ui| {
+        let button = |ui: &mut egui::Ui, icon, title, active| {
+            chrome::tool_button(ui, icon, title, active, palette)
+        };
+        ui.vertical(|ui| {
             let show_tree = if narrow { self.narrow_tree } else { self.tree };
-            if icon_button(ui, Icon::Tree, "Дерево деталей", show_tree, palette).clicked()
-            {
+            if button(ui, Icon::Tree, "Дерево деталей", show_tree).clicked() {
                 if narrow {
                     self.narrow_tree = !self.narrow_tree;
                     if self.narrow_tree {
@@ -1026,7 +1096,7 @@ impl App {
                     self.start_profile();
                 }
                 if ui
-                    .add_enabled(self.first().is_some(), egui::Button::new("Срез"))
+                    .add_enabled(self.first().is_some(), egui::Button::new("Срез плоскостью"))
                     .clicked()
                 {
                     self.start_knife();
@@ -1049,6 +1119,27 @@ impl App {
                 });
                 ui.add_enabled_ui(self.first().is_some(), |ui| {
                     ui.menu_button("Правка", |ui| {
+                        let edge_ready = self
+                            .project
+                            .face
+                            .and_then(|face| self.project.part(face.id).ok())
+                            .is_some_and(|part| {
+                                matches!(part.kind, model::Kind::Box { .. })
+                                    && part.holes.is_empty()
+                                    && self.project.is_visible(part)
+                                    && !part.locked
+                            });
+                        ui.add_enabled_ui(edge_ready, |ui| {
+                            for (title, rounded) in [("Фаска", false), ("Скругление рёбер", true)]
+                            {
+                                if ui.button(title).clicked() {
+                                    self.open_edge_tool(rounded);
+                                    ui.close_menu();
+                                }
+                            }
+                        })
+                        .response
+                        .on_disabled_hover_text("Выберите поверхности параллелепипеда без вырезов");
                         for (label, name) in [
                             ("Повернуть", "rotate_part"),
                             ("Масштабировать", "scale_part"),
@@ -1071,12 +1162,11 @@ impl App {
                 });
             });
             ui.add_enabled_ui(enabled, |ui| {
-                if icon_button(
+                if button(
                     ui,
                     Icon::Pointer,
                     "Выбрать деталь",
                     !self.face_mode && !self.measure_mode && !self.move_mode && !self.hole_mode,
-                    palette,
                 )
                 .clicked()
                 {
@@ -1085,84 +1175,44 @@ impl App {
                     self.move_mode = false;
                     self.hole_mode = false;
                 }
-                if icon_button(
-                    ui,
-                    Icon::Move,
-                    "Переместить выделенную деталь",
-                    self.move_mode,
-                    palette,
-                )
-                .clicked()
-                {
+                if button(ui, Icon::Move, "Перемещение", self.move_mode).clicked() {
                     self.move_mode = !self.move_mode;
                     self.face_mode = false;
                     self.measure_mode = false;
                     self.hole_mode = false;
                 }
-                if icon_button(
-                    ui,
-                    Icon::Face,
-                    "Указать место на грани или сетке",
-                    self.face_mode,
-                    palette,
-                )
-                .clicked()
-                {
+                if button(ui, Icon::Face, "Выбор грани", self.face_mode).clicked() {
                     self.face_mode = !self.face_mode;
                     self.measure_mode = false;
                     self.move_mode = false;
                     self.hole_mode = false;
                 }
-                if icon_button(
-                    ui,
-                    Icon::Hole,
-                    "Вырезать отверстие",
-                    self.hole_mode,
-                    palette,
-                )
-                .clicked()
-                {
+                if button(ui, Icon::Hole, "Вырез", self.hole_mode).clicked() {
                     self.start_hole();
                 }
-                if icon_button(
-                    ui,
-                    Icon::Measure,
-                    "Линейка",
-                    self.settings.ruler_panel,
-                    palette,
-                )
-                .clicked()
+                if button(ui, Icon::Measure, "Линейка", self.settings.ruler_panel).clicked()
                 {
                     self.settings.ruler_panel = !self.settings.ruler_panel;
                     self.settings_changed();
                 }
-                if ui.small_button("Привязки").clicked() {
+                if button(ui, Icon::Snap, "Привязки", self.settings.snap_panel).clicked() {
                     self.settings.snap_panel = !self.settings.snap_panel;
                     self.settings_changed();
                 }
             });
             ui.separator();
             ui.add_enabled_ui(enabled && !self.history.is_empty(), |ui| {
-                if icon_button(ui, Icon::Undo, "Отменить · Ctrl+Z", false, palette).clicked()
-                {
+                if button(ui, Icon::Undo, "Отменить", false).clicked() {
                     self.undo();
                 }
             });
             ui.add_enabled_ui(enabled && !self.redo.is_empty(), |ui| {
-                if icon_button(ui, Icon::Redo, "Повторить · Ctrl+Shift+Z", false, palette).clicked()
-                {
+                if button(ui, Icon::Redo, "Повторить", false).clicked() {
                     self.redo();
                 }
             });
             ui.separator();
-            if icon_button(
-                ui,
-                Icon::Properties,
-                "Свойства детали",
-                self.properties,
-                palette,
-            )
-            .clicked()
+            if button(ui, Icon::Properties, "Свойства детали", self.properties).clicked()
             {
                 self.properties = !self.properties;
                 self.chat_open = false;
@@ -1170,15 +1220,7 @@ impl App {
                     self.narrow_tree = false;
                 }
             }
-            if icon_button(
-                ui,
-                Icon::Sparkles,
-                "Локальный ассистент",
-                self.chat_open,
-                palette,
-            )
-            .clicked()
-            {
+            if button(ui, Icon::Sparkles, "AI-ассистент", self.chat_open).clicked() {
                 self.chat_open = !self.chat_open;
                 self.properties = false;
                 if self.chat_open && narrow {
@@ -1362,19 +1404,35 @@ impl App {
             .show(ui, |ui| self.tree_items(ui, &snapshot, None));
     }
     fn start_hole(&mut self) {
-        self.live_edit.invalidate();
-        self.knife = None;
-        self.hole_mode = true;
+        self.activate_cut();
         self.profile_mode = false;
         self.pick_profile_target = false;
         self.cut.pull = None;
         self.cut.sketch = cut_tool::Sketch::Edit;
+    }
+
+    fn activate_cut(&mut self) {
+        self.live_edit.invalidate();
+        if let Some(knife) = self.knife.take() {
+            self.parked_knife = Some(knife);
+        }
+        if !self.settings.cut_panel {
+            self.settings.cut_panel = true;
+            self.settings_changed();
+        }
+        self.hole_mode = true;
         self.face_mode = false;
         self.move_mode = false;
         self.measure_mode = false;
-        self.cut.placement = self.project.face.and_then(|face| {
-            cut_tool::Placement::new(self.project.part(face.id).ok()?, face.triangle, face.point)
-        });
+        if self.cut.placement.is_none() {
+            self.cut.placement = self.project.face.and_then(|face| {
+                cut_tool::Placement::new(
+                    self.project.part(face.id).ok()?,
+                    face.triangle,
+                    face.point,
+                )
+            });
+        }
         if self.project.face.is_none() {
             self.set_status("Щёлкните по детали в том месте, где нужно отверстие");
         }
@@ -2136,6 +2194,7 @@ impl App {
         let depth = geometry::cut_range(&part.mesh, center, place.inward, None)
             .map_or(3., |(_, end)| (end * 0.20).clamp(0.001, 3.));
         self.live_edit.invalidate();
+        self.show_knife_panel();
         self.hole_mode = false;
         self.move_mode = false;
         self.measure_mode = false;
@@ -2150,13 +2209,33 @@ impl App {
             offset: [0.; 3],
             keep_positive: None,
         });
-        self.run(command(
-            "select_face",
-            json!({"id":face.id,"triangle":face.triangle,"point":face.point}),
-        ));
+    }
+
+    fn show_knife_panel(&mut self) {
+        if !self.settings.knife_panel {
+            self.settings.knife_panel = true;
+            self.settings_changed();
+        }
     }
 
     fn start_knife(&mut self) {
+        self.show_knife_panel();
+        if self.knife.is_some() {
+            return;
+        }
+        if let Some(knife) = self
+            .parked_knife
+            .take()
+            .filter(|knife| knife.call(&self.project).is_ok())
+        {
+            self.live_edit.invalidate();
+            self.hole_mode = false;
+            self.move_mode = false;
+            self.measure_mode = false;
+            self.face_mode = false;
+            self.knife = Some(knife);
+            return;
+        }
         if let Some(face) = self.project.face {
             self.begin_separation(face);
             return;
@@ -2192,8 +2271,7 @@ impl App {
     }
 
     fn knife_panel(&mut self, ui: &mut egui::Ui, palette: Theme, enabled: bool) {
-        ui.heading("Срез плоскостью");
-        let Some(knife) = &mut self.knife else {
+        let Some(knife) = self.knife.as_mut().or(self.parked_knife.as_mut()) else {
             return;
         };
         ui.add_enabled_ui(enabled, |ui| {
@@ -3299,6 +3377,88 @@ impl App {
             });
         }
     }
+    fn operation_panels(&mut self, ctx: &egui::Context, palette: Theme, enabled: bool) {
+        let previous = [
+            self.settings.cut_panel,
+            self.settings.knife_panel,
+            self.settings.cut_pinned,
+            self.settings.knife_pinned,
+        ];
+        let [mut cut_open, mut knife_open, cut_pinned, knife_pinned] = previous;
+        let available_height = (ctx.screen_rect().height() * 0.64).clamp(230., 560.);
+        egui::Window::new("Вырез и профиль")
+            .id(egui::Id::new("cut-context"))
+            .open(&mut cut_open)
+            .movable(!cut_pinned)
+            .default_pos([173., 63.])
+            .default_width(255.)
+            .show(ctx, |ui| {
+                ui.checkbox(&mut self.settings.cut_pinned, "Закрепить окно");
+                if !self.hole_mode
+                    && ui
+                        .add_enabled(enabled, egui::Button::new("Продолжить вырез"))
+                        .clicked()
+                {
+                    self.activate_cut();
+                }
+                egui::ScrollArea::vertical()
+                    .max_height(available_height)
+                    .show(ui, |ui| self.hole_panel(ui, palette, enabled));
+                if self.hole_mode {
+                    ui.separator();
+                    self.operation_footer(ui, palette, enabled);
+                }
+            });
+        egui::Window::new("Срез плоскостью")
+            .id(egui::Id::new("knife-context"))
+            .open(&mut knife_open)
+            .movable(!knife_pinned)
+            .default_pos([455., 63.])
+            .default_width(240.)
+            .show(ctx, |ui| {
+                ui.checkbox(&mut self.settings.knife_pinned, "Закрепить окно");
+                if self.knife.is_none()
+                    && ui
+                        .add_enabled(
+                            enabled && (self.parked_knife.is_some() || self.first().is_some()),
+                            egui::Button::new("Продолжить срез"),
+                        )
+                        .clicked()
+                {
+                    self.start_knife();
+                }
+                egui::ScrollArea::vertical()
+                    .max_height(available_height)
+                    .show(ui, |ui| self.knife_panel(ui, palette, enabled));
+                if self.knife.is_some() {
+                    ui.separator();
+                    self.operation_footer(ui, palette, enabled);
+                }
+            });
+        if !cut_open && self.hole_mode {
+            self.hole_mode = false;
+            self.live_edit.invalidate();
+        }
+        if !knife_open {
+            self.parked_knife = None;
+            if self.knife.take().is_some() {
+                self.live_edit.invalidate();
+            }
+        }
+        self.settings.cut_panel = cut_open;
+        self.settings.knife_panel = knife_open;
+        if previous
+            != [
+                cut_open,
+                knife_open,
+                self.settings.cut_pinned,
+                self.settings.knife_pinned,
+            ]
+        {
+            self.settings_changed();
+        }
+    }
+
     fn dialogs(&mut self, ctx: &egui::Context) {
         let previous = (
             self.settings.ruler_panel,
@@ -3416,6 +3576,9 @@ impl App {
                 if !tool.args.is_null() {
                     if let Some(args)=tool.args.as_object_mut() {
                         for (key,value) in args {
+                            if tool.name == "finish_edges" && matches!(key.as_str(), "id" | "triangles" | "rounded") {
+                                continue;
+                            }
                             ui.horizontal_wrapped(|ui|{
                                 ui.label(argument_label(key));
                                 edit_value(ui,value,key);
@@ -3569,7 +3732,8 @@ impl App {
                     self.refine = preview
                         .plan
                         .as_ref()
-                        .and_then(|plan| serde_json::to_string(plan).ok());
+                        .and_then(|plan| serde_json::to_string(plan).ok())
+                        .map(Refinement::Plan);
                     self.chat_open = true;
                     self.properties = false;
                     self.narrow_tree = false;
@@ -3774,7 +3938,7 @@ impl eframe::App for App {
         let screen_width = ctx.screen_rect().width();
         let narrow = screen_width < 980.;
         egui::SidePanel::left("tool-rail")
-            .exact_width(56.)
+            .exact_width(if narrow { 142. } else { 158. })
             .resizable(false)
             .frame(
                 egui::Frame::none()
@@ -3788,34 +3952,6 @@ impl eframe::App for App {
                         self.tools(ui, palette, narrow, enabled);
                     });
             });
-        if self.hole_mode || self.knife.is_some() {
-            egui::SidePanel::left("cut-context")
-                .default_width(238.)
-                .width_range(172. ..=310.)
-                .resizable(true)
-                .frame(egui::Frame::none().fill(palette.panel).inner_margin(12.))
-                .show(ctx, |ui| {
-                    egui::TopBottomPanel::bottom("operation-footer")
-                        .frame(
-                            egui::Frame::none()
-                                .fill(palette.panel)
-                                .inner_margin(egui::Margin::symmetric(0., 6.)),
-                        )
-                        .show_inside(ui, |ui| {
-                            ui.separator();
-                            self.operation_footer(ui, palette, enabled);
-                        });
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            if self.knife.is_some() {
-                                self.knife_panel(ui, palette, enabled);
-                            } else if self.hole_mode {
-                                self.hole_panel(ui, palette, enabled);
-                            }
-                        });
-                });
-        }
         if !self.welcome && if narrow { self.narrow_tree } else { self.tree } {
             egui::SidePanel::right("tree")
                 .default_width(218.)
@@ -3869,6 +4005,7 @@ impl eframe::App for App {
             }
         }
         self.dialogs(ctx);
+        self.operation_panels(ctx, palette, enabled);
         let calls = if enabled
             && (self.hole_mode || self.knife.is_some())
             && (self.live_edit.visible || self.live_edit.commit)
@@ -4077,6 +4214,7 @@ fn argument_label(key: &str) -> &str {
         "angle" => "Поворот, °",
         "width" => "Ширина, мм",
         "radius" => "Радиус, мм",
+        "size" => "Размер, мм",
         _ => key,
     }
 }

@@ -9,6 +9,7 @@ pub enum Icon {
     Face,
     Hole,
     Measure,
+    Snap,
     Undo,
     Redo,
     Properties,
@@ -55,6 +56,43 @@ pub fn icon_button(
             .rect_stroke(response.rect, 8., Stroke::new(2.0_f32, theme.accent));
     }
     response.on_hover_text(name)
+}
+
+pub fn tool_button(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    title: &str,
+    selected: bool,
+    theme: Theme,
+) -> egui::Response {
+    let response = ui.add_sized(
+        [ui.available_width(), 28.],
+        egui::Button::new("").selected(selected).rounding(6.),
+    );
+    response
+        .widget_info(|| WidgetInfo::selected(WidgetType::Button, ui.is_enabled(), selected, title));
+    let color = if !ui.is_enabled() {
+        theme.muted
+    } else if selected {
+        theme.accent
+    } else {
+        theme.text
+    };
+    let painter = ui.painter().with_clip_rect(response.rect);
+    paint_icon(
+        &painter,
+        response.rect.left_center() + egui::vec2(16., 0.),
+        icon,
+        color,
+    );
+    painter.text(
+        response.rect.left_center() + egui::vec2(32., 0.),
+        egui::Align2::LEFT_CENTER,
+        title,
+        egui::FontId::proportional(13.),
+        color,
+    );
+    response.on_hover_text(title)
 }
 
 pub fn visibility_button(ui: &mut egui::Ui, visible: bool) -> egui::Response {
@@ -170,6 +208,28 @@ fn paint_icon(painter: &egui::Painter, center: Pos2, icon: Icon, color: Color32)
                 let a = n as f32 * 3.;
                 line(&[[-6. + a, -a], [-4. + a, 2. - a]]);
             }
+        }
+        Icon::Snap => {
+            line(&[
+                [-7., -6.],
+                [-7., 2.],
+                [-5., 6.],
+                [-2., 8.],
+                [2., 8.],
+                [5., 6.],
+                [7., 2.],
+                [7., -6.],
+            ]);
+            line(&[
+                [-3., -6.],
+                [-3., 2.],
+                [-1., 4.],
+                [1., 4.],
+                [3., 2.],
+                [3., -6.],
+            ]);
+            line(&[[-7., -2.], [-3., -2.]]);
+            line(&[[3., -2.], [7., -2.]]);
         }
         Icon::Undo | Icon::Redo => {
             let dir = if matches!(icon, Icon::Undo) { 1. } else { -1. };

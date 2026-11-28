@@ -78,7 +78,7 @@ pub struct Group {
     pub hidden: bool,
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Face {
     pub id: u32,
     pub triangle: usize,
@@ -119,6 +119,7 @@ impl Project {
             base: None,
             source: None,
             holes: Vec::new(),
+            edge_finishes: Vec::new(),
             xf: IDENTITY,
         });
         self.next_id
@@ -378,6 +379,7 @@ args!(Trim {
     offset: f32,
     keep_positive: bool
 });
+args!(FinishEdges {id:u32,triangles:Vec<usize>,size:f32,rounded:bool});
 args!(Boolean { id: u32, tool: u32 });
 args!(Align {ids:Vec<u32>,axis:usize,anchor:String});
 args!(FaceArgs {
@@ -792,6 +794,15 @@ pub fn registry() -> Vec<Command> {
         cmd!("intersect_bodies","Сохранить общий объём двух тел. Тело tool скрывается",Edit,Boolean,p,a,{
             boolean(p,a.id,a.tool,BooleanMode::Intersection)
         }, |id|json!({"id":id,"tool":null})),
+        cmd!("finish_edges","Обработать рёбра выбранных граней параллелепипеда. size в мм, rounded=true для скругления",Edit,FinishEdges,p,a,{
+            let part=p.edit(a.id)?;
+            ensure!(matches!(part.kind,Kind::Box { .. }) && part.holes.is_empty(), "Для обработки рёбер нужен параллелепипед без вырезов");
+            let (result,marks)=geometry::finish_box_edges(&part.mesh,&a.triangles,a.size,a.rounded)?;
+            bake(part,result);
+            part.edge_finishes=marks;
+            p.face=None;
+            Ok(if a.rounded { "Рёбра скруглены" } else { "Фаски построены" }.into())
+        }),
         cmd!("trim_by_plane","Оставить только одну сторону мировой плоскости на замкнутой детали",Edit,Trim,p,a,{
             let part=p.edit(a.id)?;
             let n=geometry::unit(a.normal)?;
@@ -928,6 +939,7 @@ fn bake(part: &mut Part, mesh: Mesh) {
     part.mesh = mesh.into();
     part.base = None;
     part.holes.clear();
+    part.edge_finishes.clear();
     part.xf = IDENTITY;
 }
 fn cut_placement(

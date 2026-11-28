@@ -40,12 +40,19 @@ pub struct Options {
     face_distance: bool,
     face_thickness: bool,
     wall: bool,
+    interior_wall: bool,
+    bottom_wall: bool,
+    minimum_wall: bool,
     remaining: bool,
     diameters: bool,
     profile_size: bool,
     radii: bool,
+    inner_radii: bool,
+    outer_radii: bool,
+    chamfers: bool,
     depth: bool,
     sides: bool,
+    edge_clearance: bool,
     spacing: bool,
     distances: bool,
     font: f32,
@@ -65,12 +72,19 @@ impl Default for Options {
             face_distance: true,
             face_thickness: true,
             wall: true,
+            interior_wall: true,
+            bottom_wall: true,
+            minimum_wall: false,
             remaining: true,
             diameters: true,
             profile_size: true,
             radii: true,
+            inner_radii: true,
+            outer_radii: true,
+            chamfers: true,
             depth: true,
             sides: true,
+            edge_clearance: true,
             spacing: true,
             distances: true,
             font: 12.,
@@ -86,7 +100,7 @@ impl Dimensions {
             (Mode::Visible, "Все видимые"),
             (Mode::Object, "Выбранные детали"),
             (Mode::Face, "Выбранные поверхности"),
-            (Mode::Radii, "Отверстия и радиусы"),
+            (Mode::Radii, "Только размеры отверстий"),
             (Mode::Thickness, "Только толщина"),
             (Mode::Distances, "Только расстояния"),
         ] {
@@ -103,19 +117,26 @@ impl Dimensions {
             ui.checkbox(&mut options.face_sizes, "Размеры отдельных поверхностей");
         });
         ui.collapsing("Толщина", |ui| {
-            ui.checkbox(&mut options.wall, "Стенки деталей");
+            ui.checkbox(&mut options.wall, "Наружные стенки");
+            ui.checkbox(&mut options.interior_wall, "Внутренние стенки");
+            ui.checkbox(&mut options.bottom_wall, "Днище детали");
             ui.checkbox(&mut options.face_thickness, "Толщина в выбранных точках");
             ui.checkbox(&mut options.remaining, "Остаток под вырезом");
             ui.checkbox(&mut options.sides, "Боковые стенки вырезов");
+            ui.checkbox(&mut options.minimum_wall, "Минимум среди измеренных стенок");
         });
         ui.collapsing("Отверстия", |ui| {
             ui.checkbox(&mut options.diameters, "Диаметры");
             ui.checkbox(&mut options.profile_size, "Ширина и высота");
             ui.checkbox(&mut options.radii, "Радиусы и скругления");
             ui.checkbox(&mut options.depth, "Глубина");
-            ui.checkbox(&mut options.spacing, "Между отверстиями и до краёв");
+            ui.checkbox(&mut options.edge_clearance, "От контура до краёв детали");
+            ui.checkbox(&mut options.spacing, "Между отверстиями");
         });
         ui.collapsing("Геометрия", |ui| {
+            ui.checkbox(&mut options.inner_radii, "Внутренние радиусы");
+            ui.checkbox(&mut options.outer_radii, "Внешние радиусы");
+            ui.checkbox(&mut options.chamfers, "Фаски");
             ui.checkbox(&mut options.edges, "Длины рёбер выделенных поверхностей");
             ui.checkbox(&mut options.angles, "Углы между выбранными поверхностями");
         });
@@ -282,16 +303,15 @@ impl Dimensions {
                         format!("X {x:.2}  Y {y:.2}  Z {z:.2} {}", project.units.label()),
                     );
                 }
+            }
+            if options.object_distance
+                && options.mode != Mode::Thickness
+                && options.mode != Mode::Radii
+            {
+                let (lo, hi) = part.mesh.bounds();
                 centers.push(add(pos, scale(add(lo, hi), 0.5)));
             }
-            round_features(
-                &mut draw,
-                part,
-                pos,
-                options.radii && matches!(options.mode, Mode::Visible | Mode::Object | Mode::Radii),
-                options.wall
-                    && matches!(options.mode, Mode::Visible | Mode::Object | Mode::Thickness),
-            );
+            round_features(&mut draw, part, pos, &self.index[&key(&part.mesh)], options);
         }
         if options.object_distance {
             for pair in centers.windows(2) {
@@ -329,6 +349,71 @@ struct Labels<'a> {
 }
 
 impl Labels<'_> {
+    fn clearance(&mut self, a: V3, b: V3, plane_normal: V3, draw_label: bool) -> bool {
+        let (start, da) = self.camera.project(self.rect, a);
+        let (end, db) = self.camera.project(self.rect, b);
+        if da <= 0.01 || db <= 0.01 || start.distance(end) < 5. {
+            return false;
+        }
+        let obstructed = |pixel| {
+            self.camera
+                .plane_point(self.rect, pixel, a, plane_normal)
+                .is_none_or(|world| (self.blocked)(pixel, self.camera.project(self.rect, world).1))
+        };
+        if (0..=12).any(|i| {
+            let p = start.lerp(end, i as f32 / 12.);
+            !self.rect.contains(p) || obstructed(p)
+        }) {
+            return false;
+        }
+        let normal = (end - start).normalized().rot90();
+        let stroke = Stroke::new(1.4_f32, self.theme.text);
+        self.painter
+            .line_segment([start, end], Stroke::new(3_f32, self.theme.main));
+        self.painter.line_segment([start, end], stroke);
+        for pixel in [start, end] {
+            self.painter
+                .line_segment([pixel - normal * 4., pixel + normal * 4.], stroke);
+        }
+        if !draw_label || self.occupied.len() >= 32 {
+            return true;
+        }
+        let delta = sub(b, a);
+        let value = dot(delta, delta).sqrt() / self.units.mm();
+        let galley = self.painter.layout_no_wrap(
+            format!("{value:.2} {}", self.units.label()),
+            FontId::proportional(self.font),
+            self.theme.text,
+        );
+        let room = galley.size() * 0.5;
+        let side = normal.x.abs() * room.x + normal.y.abs() * room.y + 5.;
+        for t in [0.5, 0.3, 0.7, 0.1, 0.9] {
+            for offset in [side, -side, side + 15., -side - 15.] {
+                let center = start.lerp(end, t) + normal * offset;
+                let label = Rect::from_center_size(center, galley.size()).expand(3.);
+                if !self.rect.contains_rect(label)
+                    || self.occupied.iter().any(|r| r.intersects(label))
+                    || [
+                        label.center(),
+                        label.min,
+                        label.max,
+                        label.left_bottom(),
+                        label.right_top(),
+                    ]
+                    .into_iter()
+                    .any(obstructed)
+                {
+                    continue;
+                }
+                self.painter.rect_filled(label, 3., self.theme.main);
+                self.painter.galley(center - room, galley, self.theme.text);
+                self.occupied.push(label);
+                return true;
+            }
+        }
+        true
+    }
+
     fn leader(&mut self, anchor: V3, value: f32, prefix: &str) {
         self.callout(
             anchor,
@@ -582,7 +667,10 @@ fn features(draw: &mut Labels, part: &Part, pos: V3, index: &RayIndex, options: 
     let show_shape = matches!(options.mode, Mode::Visible | Mode::Object | Mode::Radii);
     let show_thickness = options.mode != Mode::Distances;
     let show_spacing = options.spacing && options.mode != Mode::Thickness;
+    let show_clearance = ((options.sides || options.minimum_wall) && show_thickness)
+        || (options.edge_clearance && options.mode != Mode::Thickness);
     let mut centers = Vec::new();
+    let mut wall_samples = Vec::new();
     for hole in part.holes.iter().filter(|hole| hole.enabled).take(64) {
         if hole.profile.as_ref().is_some_and(|p| p.pull.is_some()) {
             continue;
@@ -627,7 +715,7 @@ fn features(draw: &mut Labels, part: &Part, pos: V3, index: &RayIndex, options: 
             for (i, axis) in [u, v].into_iter().enumerate() {
                 let a = point(add(hole.point, scale(axis, -sides[i] * 0.5)));
                 let b = point(add(hole.point, scale(axis, sides[i] * 0.5)));
-                if draw.line(a, b, if circular { "⌀ " } else { "" }) && circular {
+                if draw.line(a, b, if circular { "Ø " } else { "" }) && circular {
                     break;
                 }
             }
@@ -660,22 +748,26 @@ fn features(draw: &mut Labels, part: &Part, pos: V3, index: &RayIndex, options: 
                 if show_shape && options.depth {
                     draw.leader(add(pos, floor), dot(span, span).sqrt(), "Глубина");
                 }
-                if show_thickness && options.remaining {
+                if show_thickness && (options.remaining || options.minimum_wall) {
                     let mut thickness = f32::INFINITY;
                     index.hit_after(floor, axis, 0.0001, &mut thickness);
                     if thickness.is_finite() {
-                        draw.leader(add(pos, floor), thickness, "Дно");
+                        let anchor = add(pos, floor);
+                        wall_samples.push((anchor, thickness));
+                        if options.remaining {
+                            draw.leader(anchor, thickness, "Дно");
+                        }
                     }
                 }
             }
         }
-        if options.sides && show_thickness || show_spacing {
+        if show_clearance {
             let entry = toward_bottom(
                 hole.point,
                 hole.depth.map_or(0.01, |depth| depth.min(0.02) * 0.5),
             );
             let local_entry = local(entry);
-            let mut sides = Vec::new();
+            let plane_normal = crate::geometry::cross(local(u), local(v));
             for tangent in [u, scale(u, -1.), v, scale(v, -1.)] {
                 let Ok(direction) = crate::geometry::unit(local(tangent)) else {
                     continue;
@@ -689,36 +781,34 @@ fn features(draw: &mut Labels, part: &Part, pos: V3, index: &RayIndex, options: 
                 let mut wall = f32::INFINITY;
                 index.hit_after(wall_start, direction, 0.0001, &mut wall);
                 if wall.is_finite() {
-                    let anchor = add(center, scale(direction, rim));
-                    sides.push((anchor, wall));
+                    let start = add(center, scale(direction, rim));
+                    let end = add(start, scale(direction, wall));
+                    wall_samples.push((start, wall));
+                    if ((options.sides && show_thickness)
+                        || (options.edge_clearance && options.mode != Mode::Thickness))
+                        && !draw.clearance(start, end, plane_normal, true)
+                    {
+                        // The projected span can be too short to draw near edge-on.
+                        draw.leader(start, wall, "Стенка");
+                    }
                 }
-            }
-            if options.sides && show_thickness && !circular {
-                for &(anchor, wall) in &sides {
-                    draw.leader(anchor, wall, "Стенка");
-                }
-            } else if let Some(&(anchor, wall)) = sides.iter().min_by(|a, b| a.1.total_cmp(&b.1)) {
-                draw.leader(
-                    anchor,
-                    wall,
-                    if options.sides && show_thickness {
-                        "Мин. стенка"
-                    } else {
-                        "До края"
-                    },
-                );
             }
         }
-        centers.push((center, circular.then_some(hole.diameter * 0.5)));
+        centers.push(center);
+    }
+    if options.minimum_wall && show_thickness {
+        if let Some((anchor, wall)) = wall_samples.into_iter().min_by(|a, b| a.1.total_cmp(&b.1)) {
+            draw.leader(anchor, wall, "Мин. стенка");
+        }
     }
     if show_spacing {
-        for (i, &(center, _)) in centers.iter().enumerate() {
-            if let Some(&(other, _)) = centers[i + 1..].iter().min_by(|a, b| {
+        for (i, &center) in centers.iter().enumerate() {
+            if let Some(&other) = centers[i + 1..].iter().min_by(|a, b| {
                 let distance = |p| {
                     let d = sub(p, center);
                     dot(d, d)
                 };
-                distance(a.0).total_cmp(&distance(b.0))
+                distance(**a).total_cmp(&distance(**b))
             }) {
                 draw.line(center, other, "Шаг ");
             }
@@ -726,37 +816,84 @@ fn features(draw: &mut Labels, part: &Part, pos: V3, index: &RayIndex, options: 
     }
 }
 
-fn round_features(draw: &mut Labels, part: &Part, pos: V3, radii: bool, thickness: bool) {
-    let world = |p| add(pos, mat_vec(&part.xf, p));
+fn round_features(draw: &mut Labels, part: &Part, pos: V3, index: &RayIndex, options: Options) {
+    let geometry = matches!(options.mode, Mode::Visible | Mode::Object);
+    let thickness = geometry || options.mode == Mode::Thickness;
+    let local = |point| mat_vec(&part.xf, point);
+    let world = |point| add(pos, local(point));
+    let length = |a, b| {
+        let span = sub(local(a), local(b));
+        dot(span, span).sqrt()
+    };
+    if geometry {
+        for treatment in &part.edge_finishes {
+            if treatment.rounded && !options.outer_radii || !treatment.rounded && !options.chamfers
+            {
+                continue;
+            }
+            let values = treatment
+                .directions
+                .map(|axis| length(scale(axis, treatment.size), [0.; 3]) / draw.units.mm());
+            let prefix = if treatment.rounded { "R" } else { "Фаска" };
+            let [a, b] = values;
+            let label = if (a - b).abs() < 0.005 {
+                format!("{prefix} {a:.2} {}", draw.units.label())
+            } else {
+                format!("{prefix} {a:.2} × {b:.2} {}", draw.units.label())
+            };
+            draw.callout(world(treatment.anchor), label);
+        }
+    }
     match part.kind {
         Kind::Tube { r_out, r_in, h } => {
-            for radius in [r_out, r_in].into_iter().filter(|_| radii) {
-                draw.line(
-                    world([r_out, r_out, h]),
-                    world([r_out + radius, r_out, h]),
-                    "R ",
-                );
+            let center = [r_out, r_out, h];
+            for (enabled, radius, prefix) in [
+                (options.outer_radii, r_out, "R нар. "),
+                (options.inner_radii, r_in, "R вн. "),
+            ] {
+                if geometry && enabled {
+                    draw.line(world(center), world([r_out + radius, r_out, h]), prefix);
+                }
             }
-            if thickness {
-                draw.line(
-                    world([r_out + r_in, r_out, h]),
-                    world([r_out * 2., r_out, h]),
-                    "t ",
-                );
+            let outside = [r_out * 2., r_out, h];
+            let inside = [r_out + r_in, r_out, h];
+            if thickness && options.wall {
+                draw.leader(world(outside), length(outside, inside), "Нар. стенка");
+            }
+            if thickness && options.interior_wall {
+                draw.leader(world(inside), length(outside, inside), "Внутр. стенка");
             }
         }
-        Kind::Cylinder { r, h, seg } if radii && seg >= 12 => {
+        Kind::Cylinder { r, h, seg } if geometry && options.outer_radii && seg >= 12 => {
             draw.line(world([r, r, h]), world([r * 2., r, h]), "R ");
         }
         Kind::Body { w, d, h, wall } if thickness => {
-            for (a, b) in [
+            for (outside, inside) in [
                 ([0., d * 0.5, h], [wall, d * 0.5, h]),
-                ([w - wall, d * 0.5, h], [w, d * 0.5, h]),
+                ([w, d * 0.5, h], [w - wall, d * 0.5, h]),
                 ([w * 0.5, 0., h], [w * 0.5, wall, h]),
-                ([w * 0.5, d - wall, h], [w * 0.5, d, h]),
+                ([w * 0.5, d, h], [w * 0.5, d - wall, h]),
             ] {
-                if draw.line(world(a), world(b), "t ") {
-                    break;
+                if options.wall {
+                    draw.leader(world(outside), length(outside, inside), "Нар. стенка");
+                }
+                if options.interior_wall {
+                    draw.leader(world(inside), length(outside, inside), "Внутр. стенка");
+                }
+            }
+            if options.bottom_wall {
+                let entry = local([w * 0.5, d * 0.5, h]);
+                if let Ok(axis) = crate::geometry::unit(local([0., 0., -1.])) {
+                    let mut floor = f32::INFINITY;
+                    index.hit_after(entry, axis, 0.0001, &mut floor);
+                    if floor.is_finite() {
+                        let anchor = add(entry, scale(axis, floor));
+                        let mut depth = f32::INFINITY;
+                        index.hit_after(anchor, axis, 0.0001, &mut depth);
+                        if depth.is_finite() {
+                            draw.leader(add(pos, anchor), depth, "Днище");
+                        }
+                    }
                 }
             }
         }
@@ -769,6 +906,78 @@ mod tests {
     use super::*;
     use crate::{command, commands, scene};
     use serde_json::json;
+
+    #[test]
+    fn round_cut_shows_clearance_on_all_four_sides() -> anyhow::Result<()> {
+        let mut project = Project::default();
+        commands::call(
+            &mut project,
+            &command("create_box", json!({"w":30,"d":22,"h":7})),
+        )?;
+        commands::call(
+            &mut project,
+            &command(
+                "drill",
+                json!({
+                    "id":1,"point":[10,9,7],"inward":[0,0,-1],"diameter":6,"depth":5,
+                }),
+            ),
+        )?;
+        let camera = Camera {
+            center: [15., 11., 3.5],
+            yaw: 0.2,
+            pitch: -1.05,
+            distance: 44.,
+            ortho: false,
+        };
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(900., 670.));
+        let ctx = egui::Context::default();
+        let mut dimensions = Dimensions {
+            options: Options {
+                enabled: true,
+                axes: [false; 3],
+                diameters: false,
+                depth: false,
+                remaining: false,
+                radii: false,
+                spacing: false,
+                ..Options::default()
+            },
+            ..Dimensions::default()
+        };
+        let result = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            },
+            |ctx| {
+                dimensions.draw(
+                    &ctx.layer_painter(egui::LayerId::background()),
+                    rect,
+                    &camera,
+                    &project,
+                    &[],
+                    None,
+                    Theme::new(true),
+                );
+            },
+        );
+        let labels: Vec<_> = result
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text()),
+                _ => None,
+            })
+            .collect();
+        for value in ["7.00 мм", "17.00 мм", "6.00 мм", "10.00 мм"] {
+            assert!(
+                labels.contains(&value),
+                "missing {value}; labels: {labels:?}"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn model_dimensions_disappear_behind_another_part() -> anyhow::Result<()> {

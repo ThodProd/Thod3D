@@ -3,10 +3,20 @@
   "hubApi": 1,
   "id": "thod3d",
   "name": "Thod3D",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "platform": "win-x64",
   "mode": "standalone",
   "primaryLanguage": "Rust",
   "launch": { "executable": "app/thod3d.exe", "arguments": [] },
+  "integration": { "executable": "app/thod3d.exe", "arguments": ["--register-integrations"] },
+  "cleanup": { "executable": "app/thod3d.exe", "arguments": ["--unregister-integrations"] },
+  "actions": [
+    {
+      "id": "default-3d-editor",
+      "label": "Открывать 3D-файлы в Thod3D",
+      "arguments": ["--default-editor"],
+      "waitForExit": true
+    }
+  ],
   "permissions": []
 }

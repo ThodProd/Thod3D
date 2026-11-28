@@ -125,6 +125,7 @@ fn editing_a_linked_profile_updates_its_mirror_and_layer_visibility() -> Result<
 #[test]
 fn batched_face_preview_applies_the_local_normal_for_each_face() -> Result<()> {
     let mut app = App::new();
+    app.settings.cut_panel = true;
     run(
         &mut app.project,
         "create_box",
@@ -165,6 +166,93 @@ fn batched_face_preview_applies_the_local_normal_for_each_face() -> Result<()> {
     assert_eq!(part.holes[1].depth, Some(27.));
     assert_eq!(part.mesh.topology().0, 0);
     assert!(app.project.part(1)?.holes.is_empty());
+    Ok(())
+}
+
+#[test]
+fn chamfer_and_round_only_remove_material_at_selected_box_edges() -> Result<()> {
+    let mut project = Project::default();
+    run(&mut project, "create_box", json!({"w":20,"d":18,"h":10}))?;
+    let part = project.part(1)?;
+    let top = part
+        .mesh
+        .tris
+        .iter()
+        .position(|tri| model::normal(tri)[2] > 0.99)
+        .unwrap();
+    let original = geometry::solid(&part.mesh)?.volume();
+    let mut volumes = Vec::new();
+    for rounded in [false, true] {
+        let mut edited = project.clone();
+        run(
+            &mut edited,
+            "finish_edges",
+            json!({"id":1,"triangles":[top],"size":1,"rounded":rounded}),
+        )?;
+        let part = edited.part(1)?;
+        assert_eq!(part.mesh.topology(), (0, 0, 0, 0));
+        assert_eq!(part.mesh.size(), [20., 18., 10.]);
+        volumes.push(geometry::solid(&part.mesh)?.volume());
+    }
+    assert!(volumes[0] < volumes[1] && volumes[1] < original);
+    Ok(())
+}
+
+#[test]
+fn assistant_asks_about_unclear_shape_and_extrudes_explicit_shape_on_mark() -> Result<()> {
+    let mut project = Project::default();
+    run(&mut project, "create_box", json!({"w":30,"d":30,"h":12}))?;
+    run(
+        &mut project,
+        "set_position",
+        json!({"id":1,"x":13,"y":9,"z":0}),
+    )?;
+    let triangle = project
+        .part(1)?
+        .mesh
+        .tris
+        .iter()
+        .position(|tri| model::normal(tri)[0] > 0.99)
+        .unwrap();
+    run(
+        &mut project,
+        "select_face",
+        json!({"id":1,"triangle":triangle,"point":[30,12,6]}),
+    )?;
+    let temp = tempfile::tempdir()?;
+    let missing_model = temp.path().join("never-loaded.gguf");
+    let progress = temp.path().join("progress.txt");
+    let unclear = ai::plan(
+        &missing_model,
+        &project,
+        "сделай тут наружу чтото типо машины",
+        &progress,
+    )?;
+    assert!(unclear.commands.is_empty());
+    assert!(unclear.message.contains("силуэта машины"));
+    let relief = ai::plan(
+        &missing_model,
+        &project,
+        "сделай тут наружу чтото типо машины\nУточнение: рельеф 12 × 7 × 2 мм",
+        &progress,
+    )?;
+    assert_eq!(
+        relief.commands[0].args["cut"]["profile"]["shape"],
+        "polygon"
+    );
+    let explicit = ai::plan(
+        &missing_model,
+        &project,
+        "Выдави тут наружу прямоугольный выступ 8 × 4 мм на 3 мм",
+        &progress,
+    )?;
+    let outcome = worker::preview(project.clone(), &explicit.commands, &progress)?;
+    assert_eq!(outcome.project.parts.len(), 1);
+    let part = outcome.project.part(1)?;
+    assert_eq!(part.holes[0].point, [30., 12., 6.]);
+    assert_eq!(part.holes[0].inward, [-1., 0., 0.]);
+    assert_eq!(part.mesh.size(), [33., 30., 12.]);
+    assert_eq!(part.pos, [13., 9., 0.]);
     Ok(())
 }
 

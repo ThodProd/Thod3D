@@ -178,6 +178,113 @@ pub fn cut_axes(inward: V3, angle: f32) -> Result<[V3; 3]> {
     ])
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub struct EdgeFinish {
+    pub anchor: V3,
+    pub directions: [V3; 2],
+    pub size: f32,
+    pub rounded: bool,
+}
+
+pub fn finish_box_edges(
+    input: &Mesh,
+    faces: &[usize],
+    size: f32,
+    rounded: bool,
+) -> Result<(Mesh, Vec<EdgeFinish>)> {
+    ensure!(!faces.is_empty(), "Выберите поверхности детали");
+    ensure!(
+        size.is_finite() && size > 0.,
+        "Размер обработки должен быть положительным"
+    );
+    let mut planes: Vec<(V3, f32)> = Vec::new();
+    for tri in &input.tris {
+        let outward = unit(crate::model::normal(tri))?;
+        let offset = dot(tri[0], outward);
+        if !planes
+            .iter()
+            .any(|&(n, d)| dot(n, outward) > 0.9999 && (d - offset).abs() < 0.001)
+        {
+            planes.push((outward, offset));
+        }
+    }
+    let box_planes = planes.len() == 6
+        && planes.iter().enumerate().all(|(i, &(a, _))| {
+            planes[i + 1..].iter().all(|&(b, _)| {
+                let relation = dot(a, b);
+                relation < -0.9999 || relation.abs() < 0.0001
+            })
+        });
+    ensure!(box_planes, "Нужен прямоугольный параллелепипед");
+    let mut active = [false; 6];
+    for &index in faces {
+        let tri = input
+            .tris
+            .get(index)
+            .context("Выбранная поверхность изменилась")?;
+        let outward = crate::model::normal(tri);
+        let index = planes
+            .iter()
+            .position(|&(normal, _)| dot(normal, outward) > 0.9999)
+            .context("Не найдена плоскость выбранной грани")?;
+        active[index] = true;
+    }
+    for &(normal, offset) in &planes {
+        let opposite = planes
+            .iter()
+            .find(|&&(other, _)| dot(normal, other) < -0.9999)
+            .context("Не найдена противоположная грань")?;
+        ensure!(
+            size * 2. < offset + opposite.1,
+            "Размер должен быть меньше половины толщины детали"
+        );
+    }
+    let mut result = solid(input)?;
+    let (lo, hi) = input.bounds();
+    let center = crate::scene::scale(crate::scene::add(lo, hi), 0.5);
+    let mut marks = Vec::new();
+    for (i, &(a, da)) in planes.iter().enumerate() {
+        for (j, &(b, db)) in planes.iter().enumerate().skip(i + 1) {
+            if (!active[i] && !active[j]) || dot(a, b).abs() >= 0.0001 {
+                continue;
+            }
+            let inset = size
+                * if rounded {
+                    1. - std::f32::consts::FRAC_1_SQRT_2
+                } else {
+                    0.5
+                };
+            let anchor = std::array::from_fn(|axis| {
+                center[axis]
+                    + (da - dot(a, center) - inset) * a[axis]
+                    + (db - dot(b, center) - inset) * b[axis]
+            });
+            marks.push(EdgeFinish {
+                anchor,
+                directions: [a, b],
+                size,
+                rounded,
+            });
+            let steps = if rounded { 12 } else { 2 };
+            for step in 1..steps {
+                let angle = std::f64::consts::FRAC_PI_2 * f64::from(step) / f64::from(steps);
+                let (s, c) = angle.sin_cos();
+                let normal =
+                    std::array::from_fn(|axis| f64::from(a[axis]) * c + f64::from(b[axis]) * s);
+                let offset = if rounded {
+                    f64::from(da - size) * c + f64::from(db - size) * s + f64::from(size)
+                } else {
+                    f64::from(da) * c + f64::from(db - size) * s
+                };
+                let (_, keep) = result.split_by_plane(normal, offset);
+                result = keep;
+            }
+        }
+    }
+    result.status()?;
+    Ok((mesh(&result)?, marks))
+}
+
 pub fn cut_range(input: &Mesh, point: V3, axis: V3, depth: Option<f32>) -> Result<(f32, f32)> {
     ensure!(
         point.into_iter().all(f32::is_finite),

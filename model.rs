@@ -339,6 +339,8 @@ pub struct Part {
     pub base: Option<Arc<Mesh>>,
     #[serde(default)]
     pub holes: Vec<crate::geometry::Hole>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edge_finishes: Vec<crate::geometry::EdgeFinish>,
     /// Поворот / отражение / масштаб поверх параметров детали. Параметры и отверстия сохраняются.
     #[serde(default = "identity_xf")]
     pub xf: M3,
