@@ -523,12 +523,15 @@ pub fn import_with_textures(
         .and_then(|s| s.to_str())
         .unwrap_or("Деталь");
     let before = p.parts.len();
+    let mut has_animation = false;
     match extension(path).as_str() {
         "3mf" => read_3mf(p, path)?,
         "esx" => esx::read(p, path, name)?,
         "ply" => ply::read(p, path, name, unit_scale)?,
         "glb" | "gltf" | "fbx" | "usd" | "usda" | "usdc" | "usdz" => {
-            Asset::load_with_textures(path, textures)?.append(p, name, None, 0., &[])?;
+            let asset = Asset::load_with_textures(path, textures)?;
+            has_animation = !asset.clips().is_empty();
+            asset.append(p, name, None, 0., &[])?;
         }
         "stl" => {
             let mut mesh = Mesh::read_stl(path)?;
@@ -546,6 +549,7 @@ pub fn import_with_textures(
     for part in &mut p.parts[before..] {
         part.source = Some(source.clone());
         part.texture_sources = (!textures.is_empty()).then(|| textures.clone());
+        part.has_animation = Some(has_animation);
     }
     p.selection = p.parts[before..].iter().map(|part| part.id).collect();
     Ok(format!(

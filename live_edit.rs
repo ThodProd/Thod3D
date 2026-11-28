@@ -11,6 +11,7 @@ use std::{
 pub struct LiveEdit {
     pub visible: bool,
     pub commit: bool,
+    apply_requested: bool,
     requested: Vec<Call>,
     generation: u64,
     due: Instant,
@@ -24,6 +25,7 @@ impl Default for LiveEdit {
         Self {
             visible: true,
             commit: false,
+            apply_requested: false,
             requested: Vec::new(),
             generation: 0,
             due: Instant::now(),
@@ -41,6 +43,11 @@ impl LiveEdit {
         self.result = None;
         self.error = None;
         self.commit = false;
+        self.apply_requested = false;
+    }
+
+    pub fn request_apply(&mut self) {
+        self.apply_requested = true;
     }
 
     pub fn project(&self) -> Option<&Project> {
@@ -87,6 +94,9 @@ impl LiveEdit {
             if self.requested.is_empty() {
                 self.result = None;
             }
+        }
+        if std::mem::take(&mut self.apply_requested) {
+            self.commit = !self.requested.is_empty();
         }
         if let Some((generation, task)) = &self.task {
             let message = match task.try_recv() {

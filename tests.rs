@@ -844,15 +844,14 @@ fn surface_selection_and_layered_edits_preserve_the_source() -> Result<()> {
         center: patch.center,
         inward: [0., 0., -1.],
         depth: 6.,
-        angle: 0.,
-        azimuth: 0.,
+        rotation: glam::Quat::IDENTITY,
         offset: [0.; 3],
         keep_positive: None,
     };
     for knife in [
         surface::Knife {
-            angle: 24.,
-            azimuth: 40.,
+            rotation: glam::Quat::from_rotation_x(24_f32.to_radians())
+                * glam::Quat::from_rotation_y(40_f32.to_radians()),
             ..straight
         },
         straight,
@@ -924,6 +923,28 @@ fn profile_pull_layers_reopen_and_plane_keeps_chosen_side() -> Result<()> {
     )?;
     assert!((9000. ..9400.).contains(&volume(&symmetric, 1)?));
     assert!((symmetric.part(1)?.mesh.bounds().1[2] - 14.).abs() < 0.001);
+    Ok(())
+}
+
+#[test]
+fn plane_cut_handles_an_open_mesh_and_rejects_a_plane_touching_its_edge() -> Result<()> {
+    let mut project = Project::default();
+    let id = project.add("Открытая поверхность", model::Kind::Imported, [0.; 3]);
+    project.get(id)?.mesh = std::sync::Arc::new(model::Mesh {
+        tris: vec![[[-1., 0., 0.], [1., 0., 0.], [1., 1., 0.]],
+            [[-1., 0., 0.], [1., 1., 0.], [-1., 1., 0.]]],
+    });
+    assert!(run(&mut project, "separate_face",
+        json!({"id":id,"normal":[1,0,0],"offset":1,"keep_positive":null})).is_err());
+    assert!(project.part(id)?.visible);
+    run(&mut project, "separate_face",
+        json!({"id":id,"normal":[1,0,0],"offset":0,"keep_positive":null}))?;
+    assert!(!project.part(id)?.visible);
+    assert_eq!(project.parts.len(), 3);
+    assert_eq!(project.part(id + 1)?.mesh.bounds().1[0], 0.);
+    assert_eq!(project.part(id + 2)?.mesh.bounds().0[0], 0.);
+    assert_eq!(project.part(id + 1)?.mesh.tris.len(), 3);
+    assert_eq!(project.part(id + 2)?.mesh.tris.len(), 3);
     Ok(())
 }
 

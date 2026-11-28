@@ -47,17 +47,15 @@ pub struct Knife {
     pub center: V3,
     pub inward: V3,
     pub depth: f32,
-    pub angle: f32,
-    pub azimuth: f32,
+    pub rotation: glam::Quat,
     pub offset: V3,
     pub keep_positive: Option<bool>,
 }
 
 impl Knife {
     pub fn plane(&self, part: &Part) -> anyhow::Result<(V3, V3)> {
-        let [u, _, axis] = geometry::cut_axes(self.inward, self.azimuth)?;
-        let (s, c) = self.angle.to_radians().sin_cos();
-        let normal = std::array::from_fn(|i| c * axis[i] + s * u[i]);
+        let axis = geometry::unit(self.inward)?;
+        let normal = (self.rotation * glam::Vec3::from_array(axis)).to_array();
         let center = scene::add(
             self.offset,
             scene::add(
@@ -66,6 +64,21 @@ impl Knife {
             ),
         );
         Ok((center, normal))
+    }
+
+    pub fn angles(&self) -> V3 {
+        let (x, y, z) = self.rotation.to_euler(glam::EulerRot::XYZ);
+        [x, y, z].map(f32::to_degrees)
+    }
+
+    pub fn set_angles(&mut self, angles: V3) {
+        let [x, y, z] = angles.map(f32::to_radians);
+        self.rotation = glam::Quat::from_euler(glam::EulerRot::XYZ, x, y, z);
+    }
+
+    pub fn turn(&mut self, axis: usize, degrees: f32) {
+        let axis = [glam::Vec3::X, glam::Vec3::Y, glam::Vec3::Z][axis];
+        self.rotation = (glam::Quat::from_axis_angle(axis, degrees.to_radians()) * self.rotation).normalize();
     }
 
     pub fn call(
@@ -97,9 +110,10 @@ impl Knife {
         let Ok((center, normal)) = self.plane(part) else {
             return;
         };
-        let Ok([u, v, _]) = geometry::cut_axes(normal, self.azimuth) else {
+        let Ok([u, v, _]) = geometry::cut_axes(self.inward, 0.) else {
             return;
         };
+        let [u, v] = [u, v].map(|axis| (self.rotation * glam::Vec3::from_array(axis)).to_array());
         let size = part.mesh.size();
         let reach = geometry::dot(size, size).sqrt() * 0.55;
         let points: Vec<_> = [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)]
@@ -187,26 +201,48 @@ impl Knife {
             let mut next = center;
             next[axis] += 1.;
             let step = camera.project(rect, next).0 - start;
-            if step.length_sq() < 0.04 {
-                continue;
+            if step.length_sq() >= 0.04 {
+                let tip = start + step.normalized() * 47.;
+                if rect.contains(tip) {
+                    let handle = ui.interact(
+                        egui::Rect::from_center_size(tip, egui::vec2(21., 21.)),
+                        ui.id().with(("knife-axis", axis)), egui::Sense::drag(),
+                    ).on_hover_text(format!("Сместить плоскость по {}", ["X", "Y", "Z"][axis]));
+                    if handle.dragged() {
+                        let delta = ui.input(|i| i.pointer.delta());
+                        self.offset[axis] =
+                            (self.offset[axis] + delta.dot(step) / step.length_sq()).clamp(-1e6, 1e6);
+                    }
+                    painter.arrow(start, tip - start, Stroke::new(2_f32, color));
+                }
             }
-            let tip = start + step.normalized() * 47.;
-            if !rect.contains(tip) {
-                continue;
+            let [x, y] = [[-68., -48.], [0., -76.], [68., -48.]][axis];
+            let position = start + egui::vec2(x, y);
+            if rect.shrink(15.).contains(position) {
+                let name = ["X", "Y", "Z"][axis];
+                let grip = ui.interact(
+                    egui::Rect::from_center_size(position, egui::vec2(29., 29.)),
+                    ui.id().with(("knife-rotation", axis)), egui::Sense::click_and_drag(),
+                ).on_hover_text(format!("Поворот вокруг {name} · перетащите или нажмите для шага 15°"));
+                if grip.dragged() {
+                    let delta = ui.input(|i| i.pointer.delta());
+                    self.turn(axis, (delta.x - delta.y) * 0.75);
+                } else if grip.clicked() {
+                    let dir = if ui.input(|i| i.modifiers.shift) { -1. } else { 1. };
+                    self.turn(axis, dir * 15.);
+                }
+                painter.circle_filled(position, 14., Color32::from_rgba_unmultiplied(24, 29, 37, 230));
+                let stroke = Stroke::new(if grip.hovered() { 2. } else { 1.3_f32 }, color);
+                let arc = (0..=16).map(|i| {
+                    let angle = -1.3 + i as f32 * 0.34;
+                    position + egui::vec2(angle.cos(), angle.sin()) * 11.
+                }).collect::<Vec<_>>();
+                let end = arc[16];
+                let tangent = (end - arc[15]).normalized();
+                painter.add(egui::Shape::line(arc, stroke));
+                painter.arrow(end - tangent * 4., tangent * 4., stroke);
+                painter.text(position, egui::Align2::CENTER_CENTER, name, egui::FontId::proportional(10.), color);
             }
-            let handle = ui
-                .interact(
-                    egui::Rect::from_center_size(tip, egui::vec2(21., 21.)),
-                    ui.id().with(("knife-axis", axis)),
-                    egui::Sense::drag(),
-                )
-                .on_hover_text(format!("Сместить плоскость по {}", ["X", "Y", "Z"][axis]));
-            if handle.dragged() {
-                let delta = ui.input(|i| i.pointer.delta());
-                self.offset[axis] =
-                    (self.offset[axis] + delta.dot(step) / step.length_sq()).clamp(-1e6, 1e6);
-            }
-            painter.arrow(start, tip - start, Stroke::new(2_f32, color));
         }
     }
 }

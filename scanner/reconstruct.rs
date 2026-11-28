@@ -86,17 +86,59 @@ fn notify(send: &Sender<Event>, ctx: &eframe::egui::Context, event: Event) {
 
 fn installed() -> PathBuf {
     crate::project_file::data_dir()
-        .join("cache")
+        .join("scanner-engines")
         .join(CACHE_NAME)
 }
 
 pub(super) fn engine() -> Option<PathBuf> {
-    let marker = fs::read_to_string(installed().join("engine.relative")).ok()?;
-    let path = installed().join(marker.trim());
-    (path.is_file()
-        && path.starts_with(installed())
-        && path.file_name().and_then(|n| n.to_str()) == Some("colmap.exe"))
-    .then_some(path)
+    let data = crate::project_file::data_dir();
+    let selected = fs::read(data.join("scanner-engines/selected.json"))
+        .ok()
+        .and_then(|value| serde_json::from_slice::<PathBuf>(&value).ok());
+    selected
+        .filter(|path| is_engine(path))
+        .or_else(|| portable_engine(&installed()))
+        .or_else(|| portable_engine(&data.join("cache").join(CACHE_NAME)))
+        .or_else(|| {
+            let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+                .join("ThodHUB/Data/thod3d");
+            portable_engine(&local.join("scanner-engines").join(CACHE_NAME))
+                .or_else(|| portable_engine(&local.join("cache").join(CACHE_NAME)))
+        })
+        .or_else(|| {
+            let search = std::env::var_os("PATH")?;
+            std::env::split_paths(&search)
+                .map(|dir| dir.join("colmap.exe"))
+                .find(|path| is_engine(path))
+        })
+}
+
+fn is_engine(path: &Path) -> bool {
+    path.is_absolute()
+        && path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("colmap.exe"))
+        && path.is_file()
+}
+
+fn portable_engine(folder: &Path) -> Option<PathBuf> {
+    let marked = fs::read_to_string(folder.join("engine.relative")).ok();
+    let path = marked.as_deref()
+        .map(str::trim)
+        .filter(|value| Path::new(value).components().all(|c| matches!(c, std::path::Component::Normal(_))))
+        .into_iter()
+        .chain(["bin/colmap.exe", "colmap.exe"])
+        .map(|relative| folder.join(relative))
+        .find(|path| is_engine(path));
+    path
+}
+
+pub(super) fn remember_engine(path: &Path) -> Result<()> {
+    ensure!(is_engine(path), "Выберите существующий файл colmap.exe");
+    let folder = crate::project_file::data_dir().join("scanner-engines");
+    fs::create_dir_all(&folder)?;
+    let mut temp = tempfile::NamedTempFile::new_in(&folder)?;
+    serde_json::to_writer(&mut temp, path)?;
+    temp.persist(folder.join("selected.json"))?;
+    Ok(())
 }
 
 pub(super) fn install(send: Sender<Event>, ctx: eframe::egui::Context, cancelled: Arc<AtomicBool>) {
@@ -152,7 +194,7 @@ fn prepare_engine(status: &impl Fn(String), cancelled: &AtomicBool) -> Result<Pa
         "Скачанный COLMAP не прошёл проверку SHA-256"
     );
     status("Проверка и распаковка COLMAP…".into());
-    let staged = tempfile::tempdir_in(parent)?;
+    let staged = tempfile::Builder::new().prefix("colmap-").tempdir_in(parent)?;
     let mut archive = zip::ZipArchive::new(zip.reopen()?)?;
     ensure!(archive.len() <= 20_000, "Слишком много файлов COLMAP");
     let mut remaining = 2_200_000_000u64;
@@ -197,15 +239,27 @@ fn prepare_engine(status: &impl Fn(String), cancelled: &AtomicBool) -> Result<Pa
         staged.path().join("engine.relative"),
         exe.to_str().context("Неверный путь к COLMAP")?,
     )?;
-    fs::rename(staged.path(), &target)
-        .context("Не удалось переместить проверенный движок в кэш")?;
-    Ok(target.join(exe))
+    let path = if target.exists() {
+        if let Some(path) = engine() {
+            return Ok(path);
+        }
+        staged.keep().join(exe)
+    } else {
+        if let Err(error) = fs::rename(staged.path(), &target) {
+            return engine().with_context(|| format!("Не удалось сохранить проверенный COLMAP: {error}"));
+        }
+        target.join(exe)
+    };
+    remember_engine(&path)?;
+    Ok(path)
 }
 
 pub(super) struct Job {
     pub folder: PathBuf,
     pub source_photos: Vec<PathBuf>,
+    pub source_videos: Vec<PathBuf>,
     pub engine: PathBuf,
+    pub ffmpeg: Option<PathBuf>,
     pub quality: Quality,
     pub mesher: Mesher,
 }
@@ -225,10 +279,6 @@ impl Job {
     }
 
     fn run(&self, status: &impl Fn(String), cancelled: &AtomicBool) -> Result<PathBuf> {
-        ensure!(
-            self.source_photos.len() >= 12,
-            "Требуется не менее 12 фотографий"
-        );
         let work = tempfile::Builder::new()
             .prefix("reconstruction-")
             .tempdir_in(&self.folder)?
@@ -240,13 +290,27 @@ impl Job {
         fs::create_dir_all(&photos)?;
         fs::create_dir_all(&workspace)?;
         status("Подготовка исходных фотографий…".into());
-        for photo in &self.source_photos {
+        for (index, photo) in self.source_photos.iter().enumerate() {
             ensure!(!cancelled.load(Ordering::Acquire), "Обработка отменена");
-            let target = photos.join(photo.file_name().context("Кадр без имени")?);
+            let ext = photo.extension().and_then(|ext| ext.to_str()).unwrap_or_default();
+            ensure!(["jpg", "jpeg", "png"].iter().any(|v| ext.eq_ignore_ascii_case(v)), "Поддерживаются фото JPEG и PNG");
+            let target = photos.join(format!("photo-{index:04}.{ext}"));
             if fs::hard_link(photo, &target).is_err() {
                 fs::copy(photo, &target)?;
             }
         }
+        let mut count = self.source_photos.len();
+        if !self.source_videos.is_empty() {
+            let ffmpeg = self.ffmpeg.as_deref().filter(|path| path.is_file())
+                .context("FFmpeg отсутствует в папке программы. Обновите Thod3D через хаб.")?;
+            for (index, video) in self.source_videos.iter().enumerate() {
+                count += extract_frames(ffmpeg, video, &work, &photos, index, self.quality, status, cancelled)?;
+            }
+        }
+        ensure!(count >= super::server::MIN_PHOTOS,
+            "Подготовлено {count} кадров. Нужно хотя бы {} разных ракурсов. Добавьте фото или снимите объект при хорошем свете, плавно двигаясь вокруг него.",
+            super::server::MIN_PHOTOS);
+        status(format!("Подготовлено {count} кадров для COLMAP"));
         let (mesher, mesh_name) = self.mesher.args();
         let mut command = self.command("automatic_reconstructor");
         command
@@ -257,6 +321,9 @@ impl Job {
             .args([
                 "--quality",
                 self.quality.arg(),
+                // Exhaustive matching stays local. COLMAP's VIDEO preset downloads a vocabulary tree.
+                "--data_type",
+                "INDIVIDUAL",
                 "--mesher",
                 mesher,
                 "--dense",
@@ -272,7 +339,9 @@ impl Job {
             "Восстановление положения камер, облака точек и сетки",
         )?;
         let dense = workspace.join("dense");
-        let mut models = fs::read_dir(&dense)?
+        let mut models = fs::read_dir(&dense).with_context(|| {
+            format!("COLMAP не сопоставил достаточно ракурсов из {count} кадров. Добавьте снимки с перекрытием деталей. Журнал: {}", log.display())
+        })?
             .filter_map(std::result::Result::ok)
             .map(|entry| entry.path().join(mesh_name))
             .filter(|p| p.is_file())
@@ -331,6 +400,101 @@ impl Job {
     }
 }
 
+fn extract_frames(
+    ffmpeg: &Path,
+    video: &Path,
+    work: &Path,
+    output: &Path,
+    index: usize,
+    quality: Quality,
+    status: &impl Fn(String),
+    cancelled: &AtomicBool,
+) -> Result<usize> {
+    const FORMATS: &str = "mov,matroska,webm,avi,mpegts,mpeg,flv,asf";
+    let source = fs::metadata(video)?;
+    ensure!(source.is_file() && (1..=512 * 1024 * 1024).contains(&source.len()),
+        "Выберите непустое видео до 512 МиБ");
+    let probe_log = work.join(format!("video-{index}-probe.log"));
+    let mut probe = crate::worker::hidden(&ffmpeg.with_file_name("ffprobe.exe"));
+    probe.args([
+        "-v", "error", "-protocol_whitelist", "file", "-format_whitelist", FORMATS,
+        "-select_streams", "v:0", "-show_entries", "stream=duration:format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1", "-i",
+    ]).arg(video);
+    run(&mut probe, &probe_log, cancelled, status, "Чтение исходного видео на ПК")
+        .context("Не удалось прочитать видео. Поддерживаются MP4, MOV, WebM и MKV")?;
+    let duration = fs::read_to_string(&probe_log)?.lines()
+        .filter_map(|line| line.trim().parse::<f64>().ok())
+        .find(|value| value.is_finite() && *value > 0.);
+    ensure!(!duration.is_some_and(|seconds| seconds > 180.5), "Выберите видео до 3 минут. Обычно достаточно 25–45 секунд.");
+    let fps = duration.map_or(2., |seconds| (120. / seconds).clamp(0.65, 8.));
+    let size = match quality {
+        Quality::Fast => 1280,
+        Quality::Balanced => 1920,
+        Quality::Fine => 2560,
+    };
+    let samples = tempfile::tempdir_in(work)?;
+    let mut decode = crate::worker::hidden(ffmpeg);
+    decode.args([
+        "-hide_banner", "-nostdin", "-v", "error", "-filter_threads", "2", "-threads", "4",
+        "-protocol_whitelist", "file", "-format_whitelist", FORMATS, "-i",
+    ]).arg(video)
+        .args(["-map", "0:V:0", "-an", "-sn", "-dn", "-t", "180", "-frames:v", "121", "-vf"])
+        .arg(format!("fps={fps:.5},scale=w='min(iw,{size})':h='min(ih,{size})':force_original_aspect_ratio=decrease"))
+        .args(["-c:v", "mjpeg", "-threads", "2", "-q:v", "2", "-stats", "-stats_period", "0.5"])
+        .arg(samples.path().join("%05d.jpg"));
+    run(&mut decode, &work.join(format!("video-{index}-decode.log")), cancelled, status, "Извлечение кадров из видео на ПК")?;
+
+    let mut files = fs::read_dir(samples.path())?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    files.sort_unstable();
+    status(format!("Отбор разных ракурсов · {} кадров из видео", files.len()));
+    let group = if files.len() >= 30 { 2 } else { 1 };
+    let mut previous: Option<image::GrayImage> = None;
+    let mut count = 0;
+    for candidates in files.chunks(group) {
+        ensure!(!cancelled.load(Ordering::Acquire), "Обработка отменена");
+        let mut best = None;
+        for path in candidates {
+            let preview = image::open(path)?
+                .resize_exact(80, 60, image::imageops::FilterType::Triangle)
+                .into_luma8();
+            let pixels = preview.as_raw();
+            let sum: u32 = pixels.iter().map(|&pixel| u32::from(pixel)).sum();
+            if sum < pixels.len() as u32 * 6 {
+                continue;
+            }
+            if let Some(previous) = &previous {
+                let distance: u32 = pixels.iter().zip(previous.as_raw())
+                    .map(|(&a, &b)| u32::from(a.abs_diff(b))).sum();
+                if distance < pixels.len() as u32 {
+                    continue;
+                }
+            }
+            let mut sharpness = 0;
+            for y in 1..59 {
+                for x in 1..79 {
+                    let at = y * 80 + x;
+                    let edge = 4 * i32::from(pixels[at])
+                        - [at - 1, at + 1, at - 80, at + 80]
+                            .into_iter().map(|i| i32::from(pixels[i])).sum::<i32>();
+                    sharpness += i64::from(edge * edge);
+                }
+            }
+            if best.as_ref().is_none_or(|(_, _, score)| sharpness > *score) {
+                best = Some((path, preview, sharpness));
+            }
+        }
+        if let Some((path, preview, _)) = best {
+            fs::rename(path, output.join(format!("video-{index:02}-{count:04}.jpg")))?;
+            previous = Some(preview);
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
 fn run(
     command: &mut Command,
     log: &Path,
@@ -355,7 +519,7 @@ fn run(
         if let Some(result) = process.try_wait()? {
             ensure!(
                 result.success(),
-                "COLMAP завершился с ошибкой {result}. Журнал: {}",
+                "Этап «{label}» завершился с ошибкой {result}. Журнал: {}",
                 log.display()
             );
             return Ok(());
@@ -401,4 +565,50 @@ fn cancel(process: &mut Child) {
         .status();
     let _ = process.kill();
     let _ = process.wait();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires packaged FFmpeg and a real video fixture"]
+    fn extracts_video_frames_on_pc() -> Result<()> {
+        let ffmpeg = PathBuf::from(std::env::var_os("THOD3D_TEST_FFMPEG").context("FFmpeg fixture")?);
+        let video = PathBuf::from(std::env::var_os("THOD3D_TEST_SCAN_VIDEO").context("Video fixture")?);
+        let folder = tempfile::tempdir()?;
+        let output = folder.path().join("selected");
+        fs::create_dir(&output)?;
+        let count = extract_frames(&ffmpeg, &video, folder.path(), &output, 0, Quality::Fast,
+            &|message| println!("{message}"), &AtomicBool::new(false))?;
+        println!("Selected {count} distinct frames");
+        assert!(count >= crate::scanner::server::MIN_PHOTOS);
+        assert_eq!(fs::read_dir(output)?.count(), count);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires CUDA COLMAP, FFmpeg and a photogrammetry video fixture"]
+    fn reconstructs_mesh_and_texture_from_video() -> Result<()> {
+        let from_env = |name| -> Result<PathBuf> {
+            Ok(PathBuf::from(std::env::var_os(name).with_context(|| format!("Missing {name}"))?))
+        };
+        let work = tempfile::tempdir()?;
+        let job = Job {
+            folder: work.path().to_owned(),
+            source_photos: Vec::new(),
+            source_videos: vec![from_env("THOD3D_TEST_RECONSTRUCT_VIDEO")?],
+            engine: from_env("THOD3D_TEST_COLMAP")?,
+            ffmpeg: Some(from_env("THOD3D_TEST_FFMPEG")?),
+            quality: Quality::Fast,
+            mesher: Mesher::Poisson,
+        };
+        let mesh = job.run(&|message| println!("{message}"), &AtomicBool::new(false))
+            .inspect_err(|_| { eprintln!("Workspace: {}", work.path().display()); })?;
+        let mut project = crate::commands::Project::default();
+        crate::import::import(&mut project, &mesh, 1.)?;
+        assert!(!project.parts[0].mesh.tris.is_empty());
+        assert!(project.parts[0].render_texture().is_some());
+        Ok(())
+    }
 }

@@ -122,6 +122,8 @@ impl Project {
             base: None,
             source: None,
             texture_sources: None,
+            has_animation: None,
+            animation_edits: Default::default(),
             holes: Vec::new(),
             edge_finishes: Vec::new(),
             support_for: Vec::new(),
@@ -762,30 +764,50 @@ pub fn registry() -> Vec<Command> {
             p.select(vec![a.id,id])?;
             Ok(format!("Разрез: детали #{} и #{id}",a.id))
         }, |id|json!({"id":id,"normal":[0,0,1],"offset":5})),
-        cmd!("separate_face","Выполнить замкнутый срез плоскостью, сохранив исходную деталь скрытой. keep_positive=null сохраняет обе стороны",Edit,Separate,p,a,{
+        cmd!("separate_face","Разделить деталь плоскостью, сохранив исходную деталь скрытой. Замкнутые детали получают крышки на срезе. keep_positive=null сохраняет обе стороны",Edit,Separate,p,a,{
             let part=p.edit(a.id)?;
             let n=geometry::unit(a.normal)?;
             ensure!(a.offset.is_finite(),"Некорректное положение плоскости");
-            let solid=geometry::solid(&part.mesh)?;
-            let (inside,outside)=solid.split_by_plane(n.map(f64::from), f64::from(a.offset-geometry::dot(n,part.pos)));
-            let inside=geometry::mesh(&inside)?;
-            let outside=geometry::mesh(&outside)?;
+            let offset=a.offset-geometry::dot(n,part.pos);
+            let section=geometry::solid(&part.mesh).or_else(|error| {
+                let repaired=geometry::repair(&part.mesh).map_err(|_| error)?;
+                geometry::solid(&repaired)
+            });
+            let (inside,outside,kind)=match section {
+                Ok(solid) => {
+                    let (inside,outside)=solid.split_by_plane(n.map(f64::from), f64::from(offset));
+                    let inside=geometry::mesh(&inside).context("Плоскость должна проходить сквозь деталь")?;
+                    let outside=geometry::mesh(&outside).context("Плоскость должна проходить сквозь деталь")?;
+                    (inside,outside,"Замкнутый срез")
+                }
+                Err(_) => {
+                    let (inside,outside)=geometry::split_surface(&part.mesh,n,offset)?;
+                    (inside,outside,"Срез поверхности с открытыми краями")
+                }
+            };
             part.visible=false;
             let original=part.clone();
             if let Some(positive)=a.keep_positive {
                 let id=duplicate(p,&original,0,0.," · срез");
                 let side=p.get(id)?;
                 bake(side,if positive {inside} else {outside});
+                side.has_animation=Some(false);
+                side.animation_edits.clear();
                 side.visible=true;
                 p.select(vec![id])?;
-                return Ok(format!("Закрытый срез: деталь #{id}"));
+                return Ok(format!("{kind} · деталь #{id}"));
             }
             let first=duplicate(p,&original,0,0.," · сторона");
             let second=duplicate(p,&original,0,0.," · основа");
-            let side=p.get(first)?; bake(side,outside); side.visible=true;
-            let base=p.get(second)?; bake(base,inside); base.visible=true;
+            for (id,mesh) in [(first,outside),(second,inside)] {
+                let side=p.get(id)?;
+                bake(side,mesh);
+                side.has_animation=Some(false);
+                side.animation_edits.clear();
+                side.visible=true;
+            }
             p.select(vec![first])?;
-            Ok(format!("Отделена сторона: детали #{first} и #{second}"))
+            Ok(format!("{kind} · детали #{first} и #{second}"))
         }),
         cmd!("merge_bodies","Объединить два замкнутых тела id и tool",Edit,Boolean,p,a,{
             boolean(p,a.id,a.tool,BooleanMode::Union)

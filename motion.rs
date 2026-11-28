@@ -1,10 +1,38 @@
 use crate::{commands::Project, import::Asset, scene::Camera};
 use eframe::egui;
+use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     path::PathBuf,
     sync::mpsc,
     time::{Duration, Instant},
 };
+
+pub type Edits = BTreeMap<usize, ClipEdit>;
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClipEdit {
+    start: f32,
+    end: Option<f32>,
+    speed: f32,
+    reverse: bool,
+    repeat: bool,
+    muted_layers: Vec<usize>,
+}
+
+impl Default for ClipEdit {
+    fn default() -> Self {
+        Self { start: 0., end: None, speed: 1., reverse: false, repeat: true, muted_layers: Vec::new() }
+    }
+}
+
+impl ClipEdit {
+    fn bounds(&self, duration: f32) -> (f32, f32) {
+        let end = self.end.unwrap_or(duration).clamp(0., duration);
+        (self.start.clamp(0., end), end)
+    }
+}
 
 enum Response {
     Loaded(Vec<crate::import::Clip>, Project),
@@ -32,6 +60,11 @@ pub struct Motion {
     project: Option<Project>,
     frame_on_load: bool,
     targets: Vec<u32>,
+    edits: Edits,
+    saved: Edits,
+    editing: bool,
+    apply: bool,
+    autoplay: bool,
     error: Option<String>,
 }
 
@@ -108,6 +141,11 @@ impl Motion {
             project: None,
             frame_on_load: false,
             targets: Vec::new(),
+            edits: Edits::new(),
+            saved: Edits::new(),
+            editing: false,
+            apply: false,
+            autoplay: false,
             error: None,
         }
     }
@@ -124,6 +162,12 @@ impl Motion {
                         .first()
                         .map_or_else(Vec::new, |clip| vec![true; clip.layers.len()]);
                     self.clips = clips;
+                    if let Some(clip) = self.clips.first() {
+                        let edit = self.edits.get(&0).cloned().unwrap_or_default();
+                        let (start, end) = edit.bounds(clip.duration);
+                        self.sample.time = if edit.reverse { end } else { start };
+                        self.playing = self.autoplay && end > start;
+                    }
                 }
                 Response::Frame(project) => self.project = Some(project),
                 Response::Error(error) => {
@@ -137,8 +181,19 @@ impl Motion {
         self.last_tick = now;
         if self.playing {
             let duration = self.clips[self.sample.clip].duration;
-            self.sample.time = (self.sample.time + delta).rem_euclid(duration.max(0.001));
-            ctx.request_repaint_after(Duration::from_millis(32));
+            let edit = self.edits.get(&self.sample.clip).cloned().unwrap_or_default();
+            let (start, end) = edit.bounds(duration);
+            let direction = if edit.reverse { -1. } else { 1. };
+            let next = self.sample.time + delta * edit.speed.clamp(0.1, 4.) * direction;
+            if edit.repeat && end > start {
+                self.sample.time = start + (next - start).rem_euclid(end - start);
+            } else {
+                self.sample.time = next.clamp(start, end);
+                self.playing = next > start && next < end;
+            }
+            if self.playing {
+                ctx.request_repaint_after(Duration::from_millis(32));
+            }
         }
         let mut open = true;
         ui.horizontal(|ui| {
@@ -170,9 +225,22 @@ impl Motion {
                     .clicked()
                 {
                     self.playing = !self.playing;
+                    if self.playing {
+                        let clip = &self.clips[self.sample.clip];
+                        let edit = self.edits.get(&self.sample.clip).cloned().unwrap_or_default();
+                        let (start, end) = edit.bounds(clip.duration);
+                        if edit.reverse && self.sample.time <= start {
+                            self.sample.time = end;
+                        } else if !edit.reverse && self.sample.time >= end {
+                            self.sample.time = start;
+                        }
+                    }
                 }
                 if ui.button("Сначала").clicked() {
-                    self.sample.time = 0.;
+                    let clip = &self.clips[self.sample.clip];
+                    let edit = self.edits.get(&self.sample.clip).cloned().unwrap_or_default();
+                    let (start, end) = edit.bounds(clip.duration);
+                    self.sample.time = if edit.reverse { end } else { start };
                 }
                 egui::ComboBox::from_id_salt("motion-clip")
                     .selected_text(&self.clips[self.sample.clip].name)
@@ -181,41 +249,76 @@ impl Motion {
                             ui.selectable_value(&mut self.sample.clip, index, &clip.name);
                         }
                     });
+                ui.toggle_value(&mut self.editing, "Редактировать клип");
             });
             let clip = &self.clips[self.sample.clip];
+            let mut edit = self.edits.get(&self.sample.clip).cloned().unwrap_or_default();
+            let (start, end) = edit.bounds(clip.duration);
             if before != self.sample.clip {
-                self.sample.layers = vec![true; clip.layers.len()];
-                self.sample.time = 0.;
+                self.sample.time = if edit.reverse { end } else { start };
             }
+            self.sample.time = self.sample.time.clamp(start, end);
             let timeline = ui.add(
-                egui::Slider::new(&mut self.sample.time, 0.0..=clip.duration.max(0.001))
+                egui::Slider::new(&mut self.sample.time, start..=end)
                     .suffix(" с")
                     .fixed_decimals(2)
                     .text("Время"),
             );
-            if timeline.dragged() {
+            if timeline.changed() {
                 self.playing = false;
             }
-            if !clip.layers.is_empty() {
-                ui.collapsing("Слои анимации FBX", |ui| {
-                    for (index, (active, name)) in self
-                        .sample
-                        .layers
-                        .iter_mut()
-                        .zip(clip.layers.iter())
-                        .enumerate()
-                    {
-                        ui.checkbox(
-                            active,
-                            if name.is_empty() {
-                                format!("Слой {}", index + 1)
-                            } else {
-                                name.clone()
-                            },
-                        );
+            if self.editing {
+                ui.horizontal_wrapped(|ui| {
+                    let mut start = start;
+                    let mut end = end;
+                    ui.label("Начало");
+                    if ui.add(egui::DragValue::new(&mut start).range(0. ..=end).speed(0.02).suffix(" с")).changed() {
+                        edit.start = start;
+                    }
+                    ui.label("Конец");
+                    if ui.add(egui::DragValue::new(&mut end).range(start..=clip.duration).speed(0.02).suffix(" с")).changed() {
+                        edit.end = (end != clip.duration).then_some(end);
+                    }
+                    ui.label("Скорость");
+                    ui.add(egui::DragValue::new(&mut edit.speed).range(0.1..=4.).speed(0.01).suffix("×"));
+                    ui.checkbox(&mut edit.reverse, "Обратный ход");
+                    ui.checkbox(&mut edit.repeat, "Повторять");
+                });
+                if !clip.layers.is_empty() {
+                    ui.collapsing("Слои анимации FBX", |ui| {
+                        for (index, name) in clip.layers.iter().enumerate() {
+                            let mut active = !edit.muted_layers.contains(&index);
+                            let label = if name.is_empty() { format!("Слой {}", index + 1) } else { name.clone() };
+                            if ui.checkbox(&mut active, label).changed() {
+                                if active {
+                                    edit.muted_layers.retain(|&item| item != index);
+                                } else {
+                                    edit.muted_layers.push(index);
+                                    edit.muted_layers.sort_unstable();
+                                }
+                            }
+                        }
+                    });
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Сбросить клип").clicked() {
+                        edit = ClipEdit::default();
+                    }
+                    if edit == ClipEdit::default() {
+                        self.edits.remove(&self.sample.clip);
+                    } else {
+                        self.edits.insert(self.sample.clip, edit.clone());
+                    }
+                    if self.targets.is_empty() {
+                        ui.weak("Чтобы сохранить правки, сначала импортируйте модель.");
+                    } else if ui.add_enabled(self.saved != self.edits, egui::Button::new("Применить к проекту")).clicked() {
+                        self.apply = true;
                     }
                 });
             }
+            let (start, end) = edit.bounds(clip.duration);
+            self.sample.time = self.sample.time.clamp(start, end);
+            self.sample.layers = (0..clip.layers.len()).map(|index| !edit.muted_layers.contains(&index)).collect();
         }
         if open && !self.clips.is_empty() && !self.busy && self.sent.as_ref() != Some(&self.sample)
         {
@@ -249,13 +352,28 @@ impl Motion {
                 .parts
                 .iter()
                 .filter(|entry| {
-                    entry.source == part.source && entry.group.is_some_and(|id| root(id) == group)
+                    entry.has_animation != Some(false)
+                        && entry.source == part.source
+                        && entry.group.is_some_and(|id| root(id) == group)
                 })
                 .map(|entry| entry.id)
                 .collect()
         } else {
             vec![id]
         };
+        self.edits = self.targets.iter().filter_map(|id| project.part(*id).ok())
+            .find(|part| !part.animation_edits.is_empty()).map_or_else(Edits::new, |part| part.animation_edits.clone());
+        self.saved = self.edits.clone();
+        self.autoplay = true;
+    }
+
+    pub fn take_edits(&mut self) -> Option<(Vec<u32>, Edits)> {
+        if std::mem::take(&mut self.apply) {
+            self.saved = self.edits.clone();
+            Some((self.targets.clone(), self.saved.clone()))
+        } else {
+            None
+        }
     }
 
     pub fn take_fit(&mut self) -> bool {
@@ -301,5 +419,28 @@ impl Motion {
         let mut focus = display.clone();
         focus.selection = self.targets.clone();
         camera.frame(&focus, !self.targets.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clip_edits_roundtrip_in_the_project() -> anyhow::Result<()> {
+        let mut project = Project::default();
+        crate::commands::call(&mut project, &crate::command("create_box", serde_json::json!({"w":6,"d":6,"h":6})))?;
+        let edit = ClipEdit {
+            start: 0.25, end: Some(1.5), speed: 0.75, reverse: true, repeat: false, muted_layers: vec![1],
+        };
+        project.get(1)?.animation_edits.insert(0, edit.clone());
+        let folder = tempfile::tempdir()?;
+        let file = folder.path().join("clip.thod3d");
+        crate::project_file::save(&file, &project)?;
+        let loaded = crate::project_file::load(&file)?;
+        let restored = &loaded.part(1)?.animation_edits[&0];
+        assert!(restored == &edit);
+        assert_eq!(restored.bounds(1.), (0.25, 1.));
+        Ok(())
     }
 }

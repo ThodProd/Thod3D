@@ -11,6 +11,7 @@ use std::{
     },
 };
 
+mod camera_tls;
 mod export;
 mod reconstruct;
 mod server;
@@ -22,6 +23,7 @@ pub struct Scanner {
     session: Option<server::Session>,
     qr: Option<egui::TextureHandle>,
     secure: bool,
+    custom_tls: bool,
     host: String,
     cert: Option<PathBuf>,
     key: Option<PathBuf>,
@@ -35,6 +37,10 @@ pub struct Scanner {
     preview_pending: Option<mpsc::Receiver<anyhow::Result<Project>>>,
     camera: Camera,
     auto_started: bool,
+    started_revision: u64,
+    local_photos: Vec<PathBuf>,
+    local_videos: Vec<PathBuf>,
+    reconstruct_local: bool,
     imported: bool,
     export_format: usize,
     exporting: Option<mpsc::Receiver<anyhow::Result<()>>>,
@@ -66,6 +72,9 @@ impl Scanner {
         let tls = self
             .secure
             .then(|| {
+                if !self.custom_tls {
+                    return Ok(camera_tls::LocalCertificate::prepare(ip)?.tls(ip));
+                }
                 let cert = self
                     .cert
                     .as_ref()
@@ -88,6 +97,7 @@ impl Scanner {
         self.preview = None;
         self.preview_pending = None;
         self.auto_started = false;
+        self.started_revision = 0;
         self.imported = false;
         self.status = "Откройте QR-код камерой телефона в той же сети Wi-Fi.".into();
         Ok(())
@@ -100,36 +110,45 @@ impl Scanner {
         (send, cancel)
     }
 
-    fn start_reconstruction(&mut self, ctx: &egui::Context) {
-        let (Some(engine), Some(session)) = (&self.engine, &self.session) else {
+    fn start_reconstruction(&mut self, ctx: &egui::Context, local: bool) {
+        let Some(engine) = self.engine.as_ref().filter(|path| path.is_file()).cloned() else {
+            self.engine = None;
             return;
         };
+        let mut source_photos = Vec::new();
+        let mut source_videos = Vec::new();
+        let folder = if let Some(session) = self.session.as_ref().filter(|_| !local) {
+            let state = session.state.lock().unwrap();
+            let photos = session.folder.join("photos");
+            source_photos.extend(state.photos.values().map(|photo| server::photo_path(&photos, &photo.id, photo.mime)));
+            source_videos.extend(state.videos.iter().filter(|(_, clip)| clip.complete)
+                .map(|(id, _)| session.folder.join("videos").join(format!("{id}.video"))));
+            self.started_revision = state.revision;
+            session.folder.clone()
+        } else {
+            source_photos.clone_from(&self.local_photos);
+            source_videos.clone_from(&self.local_videos);
+            crate::project_file::data_dir().join("scan").join("local")
+        };
+        if let Err(error) = fs::create_dir_all(&folder) {
+            self.status = format!("Не удалось открыть папку сканера: {error}");
+            self.reconstruct_local = false;
+            return;
+        }
         let work = reconstruct::Job {
-            folder: session.folder.clone(),
-            source_photos: session
-                .state
-                .lock()
-                .unwrap()
-                .photos
-                .values()
-                .map(|photo| {
-                    session.folder.join("photos").join(format!(
-                        "{}.{}",
-                        photo.id,
-                        if photo.mime == "image/jpeg" {
-                            "jpg"
-                        } else {
-                            "png"
-                        }
-                    ))
-                })
-                .collect(),
-            engine: engine.clone(),
+            folder,
+            source_photos,
+            source_videos,
+            engine,
+            ffmpeg: std::env::current_exe().ok().map(|path| path.with_file_name("ffmpeg").join("ffmpeg.exe")),
             quality: self.quality,
             mesher: self.mesher,
         };
         let (send, cancel) = self.job();
         self.auto_started = true;
+        if local {
+            self.reconstruct_local = false;
+        }
         self.result = None;
         self.preview = None;
         self.preview_pending = None;
@@ -219,15 +238,14 @@ impl Scanner {
         renderer: Option<&Renderer>,
     ) -> Option<PathBuf> {
         self.poll(ctx);
-        if self.engine.is_some()
-            && self.job.is_none()
-            && !self.auto_started
-            && self
-                .session
-                .as_ref()
-                .is_some_and(|session| session.state.lock().unwrap().finished)
-        {
-            self.start_reconstruction(ctx);
+        if self.engine.is_some() && self.job.is_none() {
+            let mobile = self.session.as_ref().is_some_and(|session| {
+                let state = session.state.lock().unwrap();
+                state.finished && state.revision != self.started_revision
+            });
+            if mobile || self.reconstruct_local {
+                self.start_reconstruction(ctx, !mobile);
+            }
         }
         let mut import = if !self.imported && ready && self.preview.is_some() {
             self.imported = true;
@@ -238,7 +256,7 @@ impl Scanner {
         if !self.open {
             return import;
         }
-        if self.engine.is_none() {
+        if self.engine.as_ref().is_none_or(|path| !path.is_file()) {
             self.engine = reconstruct::engine();
         }
         let mut open = self.open;
@@ -342,6 +360,11 @@ impl Scanner {
                         state.photos.len(),
                         state.bytes as f64 / 1048576.
                     ));
+                    for video in state.videos.values() {
+                        ui.label(format!("{} · {:.1} МиБ",
+                            if video.complete { "Видео принято" } else { "Принимается видео" },
+                            video.bytes as f64 / 1048576.));
+                    }
                     if state.pending > 0 {
                         ui.label("Принимается кадр…");
                     }
@@ -361,6 +384,11 @@ impl Scanner {
                     }
                 });
             });
+            let export_certificate = session.address.starts_with("https://") && !self.custom_tls
+                && ui.button("Сохранить сертификат для телефона…").clicked();
+            if session.address.starts_with("http://") {
+                ui.weak("Для живой камеры завершите сессию и включите HTTPS. Запись видео и загрузка файлов работают сейчас.");
+            }
             ui.collapsing("Принятые кадры", |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt("scan-photos")
@@ -377,10 +405,13 @@ impl Scanner {
                     });
             });
             drop(state);
+            if export_certificate {
+                self.export_camera_certificate();
+            }
             if close {
                 self.session = None;
                 self.qr = None;
-                self.status = "Локальный сервер остановлен. Исходные фото сохранены.".into();
+                self.status = "Локальный сервер остановлен. Исходные файлы сохранены.".into();
             }
             return;
         }
@@ -408,8 +439,17 @@ impl Scanner {
                 }
             }
         });
-        ui.checkbox(&mut self.secure, "Доверенный HTTPS для автосъёмки");
+        ui.checkbox(&mut self.secure, "Живая камера в браузере (HTTPS)");
         if self.secure {
+            ui.checkbox(&mut self.custom_tls, "Использовать свой сертификат PEM");
+            if !self.custom_tls {
+                if ui.add_enabled(self.ip.is_some(), egui::Button::new("Сохранить сертификат для телефона…")).clicked() {
+                    self.export_camera_certificate();
+                }
+                ui.weak("Установите сохранённый сертификат на телефоне и разрешите доверие к нему. Затем откройте QR-код HTTPS и нажмите «Начать автосъёмку».");
+                ui.weak("На iPhone включите доверие в «Настройки → Основные → Об этом устройстве → Доверие сертификатам».");
+                return;
+            }
             ui.add(
                 egui::TextEdit::singleline(&mut self.host).hint_text("Имя хоста из сертификата"),
             );
@@ -441,8 +481,20 @@ impl Scanner {
             });
             ui.weak("Имя хоста должно вести на выбранный IP, а сертификат должен быть доверенным на телефоне.");
         } else {
-            ui.weak("По обычному Wi-Fi достаточно одного видео. Сканер сам выберет кадры. Для живой камеры на странице нужен доверенный HTTPS.");
+            ui.weak("По обычному Wi-Fi достаточно одного видео. Thod3D выберет кадры и построит модель на ПК.");
         }
+    }
+
+    fn export_camera_certificate(&mut self) {
+        let Some(ip) = self.ip else { return };
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Сертификат", &["cer"])
+            .set_file_name("Thod3D-Camera.cer")
+            .save_file() else { return };
+        self.status = match camera_tls::LocalCertificate::prepare(ip).and_then(|certificate| certificate.export(path)) {
+            Ok(()) => "Сертификат сохранён. Перенесите его на телефон и включите доверие в настройках.".into(),
+            Err(error) => format!("Не удалось сохранить сертификат: {error:#}"),
+        };
     }
 
     fn reconstruction(&mut self, ui: &mut egui::Ui, theme: Theme) {
@@ -456,21 +508,66 @@ impl Scanner {
             });
             return;
         }
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Открыть видео…").clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Видео", &["mp4", "mov", "m4v", "webm", "mkv", "avi", "mts"])
+                    .pick_file()
+                {
+                    self.local_photos.clear();
+                    self.local_videos = vec![path];
+                    self.reconstruct_local = true;
+                    self.status = if self.engine.is_none() {
+                        "Видео выбрано. Укажите или установите COLMAP для запуска.".into()
+                    } else {
+                        "Подготовка видео…".into()
+                    };
+                }
+            }
+            if ui.button("Открыть фотографии…").clicked() {
+                if let Some(paths) = rfd::FileDialog::new()
+                    .add_filter("Фотографии", &["jpg", "jpeg", "png"]).pick_files()
+                {
+                    self.local_photos = paths;
+                    self.local_videos.clear();
+                    self.reconstruct_local = self.local_photos.len() >= server::MIN_PHOTOS;
+                    self.status = format!("Выбрано фото: {}. Для построения нужно от {} разных ракурсов.",
+                        self.local_photos.len(), server::MIN_PHOTOS);
+                }
+            }
+            if !self.local_videos.is_empty() || !self.local_photos.is_empty() {
+                if ui.button("Убрать файлы с ПК").clicked() {
+                    self.local_videos.clear();
+                    self.local_photos.clear();
+                    self.reconstruct_local = false;
+                }
+                if let Some(name) = self.local_videos.first().and_then(|path| path.file_name()) {
+                    ui.weak(name.to_string_lossy());
+                } else {
+                    ui.weak(format!("Фото с ПК: {}", self.local_photos.len()));
+                }
+            }
+        });
+        if let Some(path) = &self.engine {
+            ui.weak("COLMAP готов · хранится между обновлениями").on_hover_text(path.display().to_string());
+        }
+        if ui.button(if self.engine.is_some() { "Сменить COLMAP…" } else { "Выбрать colmap.exe…" }).clicked() {
+            if let Some(path) = rfd::FileDialog::new().add_filter("COLMAP", &["exe"]).pick_file() {
+                match reconstruct::remember_engine(&path) {
+                    Ok(()) => {
+                        self.engine = Some(path);
+                        self.status = "Путь к COLMAP сохранён.".into();
+                    }
+                    Err(error) => self.status = format!("Не удалось сохранить путь: {error:#}"),
+                }
+            }
+        }
         if self.engine.is_none() {
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Установить COLMAP CUDA · 395 МиБ").clicked() {
                     let (send, cancel) = self.job();
                     self.status = "Загрузка официального COLMAP…".into();
                     reconstruct::install(send, ui.ctx().clone(), cancel);
-                }
-                if ui.button("Выбрать colmap.exe…").clicked() {
-                    self.engine = rfd::FileDialog::new()
-                        .add_filter("COLMAP", &["exe"])
-                        .pick_file()
-                        .filter(|path| {
-                            path.file_name()
-                                .is_some_and(|name| name.eq_ignore_ascii_case("colmap.exe"))
-                        });
                 }
             });
             ui.weak("Плотное построение использует сборку COLMAP с CUDA и видеокарту NVIDIA.");
@@ -492,20 +589,22 @@ impl Scanner {
                     }
                 });
         });
-        let (count, finished) = self.session.as_ref().map_or((0, false), |session| {
-            let state = session.state.lock().unwrap();
-            (state.photos.len(), state.finished)
-        });
+        let local = !self.local_photos.is_empty() || !self.local_videos.is_empty();
+        let ready = if local {
+            self.local_photos.len() >= server::MIN_PHOTOS || !self.local_videos.is_empty()
+        } else {
+            self.session.as_ref().is_some_and(|session| session.state.lock().unwrap().ready())
+        };
         let label = if self.auto_started {
             "Построить заново"
         } else {
             "Построить модель"
         };
         let manual = ui
-            .add_enabled(count >= 12, chrome::primary(label, theme))
+            .add_enabled(ready, chrome::primary(label, theme))
             .clicked();
-        if manual || (finished && !self.auto_started) {
-            self.start_reconstruction(ui.ctx());
+        if manual {
+            self.start_reconstruction(ui.ctx(), local);
         }
     }
 }

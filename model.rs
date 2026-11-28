@@ -417,6 +417,10 @@ pub struct Part {
     pub source: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub texture_sources: Option<crate::import::TextureSources>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_animation: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub animation_edits: crate::motion::Edits,
     #[serde(default)]
     pub base: Option<Arc<Mesh>>,
     #[serde(default)]

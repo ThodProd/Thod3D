@@ -369,6 +369,7 @@ impl App {
         self.knife = None;
         self.parked_knife = None;
         if let Some(p) = self.history.pop() {
+            self.motion = None;
             self.redo.push(std::mem::replace(&mut self.project, p));
             self.dirty = true;
         }
@@ -379,6 +380,7 @@ impl App {
         self.knife = None;
         self.parked_knife = None;
         if let Some(p) = self.redo.pop() {
+            self.motion = None;
             self.history.push(std::mem::replace(&mut self.project, p));
             self.dirty = true;
         }
@@ -1005,6 +1007,31 @@ impl App {
                     .clicked()
                 {
                     self.decide(Decision::New);
+                }
+                let animated = self.first().filter(|&id| self.animation_source(id).is_some())
+                    .or_else(|| self.project.parts.iter().find(|part| self.project.is_visible(part)
+                        && self.animation_source(part.id).is_some()).map(|part| part.id));
+                if animated.is_some() || self.motion.is_some() {
+                    if chrome::icon_button(ui, Icon::Animation, "Просмотреть анимацию", self.motion.is_some(), palette).clicked() {
+                        if self.motion.is_some() {
+                            self.motion = None;
+                        } else if let Some(id) = animated {
+                            self.open_animation(id, ui.ctx());
+                        }
+                    }
+                }
+                if !self.welcome {
+                    chrome::icon_menu(ui, Icon::Texture, "Текстуры", palette, |ui| {
+                        self.texture_toggle(ui);
+                        let selected = self.first().and_then(|id| self.project.part(id).ok()
+                            .and_then(|part| part.render_texture().map(|texture| (id, texture.clone()))));
+                        if ui.add_enabled(selected.is_some(), egui::Button::new("Просмотр и правка текстуры…")).clicked() {
+                            if let Some((id, texture)) = selected {
+                                self.texture_edit = Some(texture_edit::Editor::new(id, texture));
+                                ui.close_menu();
+                            }
+                        }
+                    });
                 }
             });
             if !compact && ui.available_width() > 585. {
@@ -2428,8 +2455,7 @@ impl App {
             center,
             inward: place.inward,
             depth,
-            angle: 0.,
-            azimuth: 0.,
+            rotation: glam::Quat::IDENTITY,
             offset: [0.; 3],
             keep_positive: None,
         });
@@ -2495,8 +2521,7 @@ impl App {
             center,
             inward: [0., 0., -1.],
             depth: 0.,
-            angle: 0.,
-            azimuth: 0.,
+            rotation: glam::Quat::IDENTITY,
             offset: [0.; 3],
             keep_positive: None,
         });
@@ -2555,18 +2580,7 @@ impl App {
                 }
             }
             ui.weak("Красная стрелка на сцене показывает сторону, которая будет удалена.");
-            ui.horizontal(|ui| {
-                if ui.selectable_label(knife.angle == 0., "Прямой").clicked() {
-                    knife.angle = 0.;
-                }
-                if ui
-                    .selectable_label(knife.angle != 0., "Под углом")
-                    .clicked()
-                    && knife.angle == 0.
-                {
-                    knife.angle = 30.;
-                }
-            });
+            ui.weak("Для открытой сетки края среза останутся открытыми.");
             let units = self.project.units;
             let reach = self
                 .project
@@ -2576,6 +2590,9 @@ impl App {
                     geometry::cut_range(&part.mesh, knife.center, knife.inward, None).ok()
                 })
                 .map_or(knife.depth * 2., |(_, end)| end);
+            let tilt = self.project.part(knife.face.id).ok()
+                .and_then(|part| knife.plane(part).ok())
+                .map_or(0., |(_, normal)| geometry::dot(normal, knife.inward).clamp(-1., 1.).acos().to_degrees());
             cut_tool::section_diagram(
                 ui,
                 palette,
@@ -2583,14 +2600,10 @@ impl App {
                     "{:.3} {}   ·   {:.0}°",
                     knife.depth / units.mm(),
                     units.label(),
-                    knife.angle
+                    tilt
                 ),
                 knife.depth / reach.max(0.001),
-                if knife.angle == 0. {
-                    0.
-                } else {
-                    knife.angle / 5.
-                },
+                tilt / 5.,
                 false,
                 true,
             );
@@ -2600,21 +2613,24 @@ impl App {
                     length_field(ui, axis, offset, units, -1e6..=1e6);
                 }
             });
-            if knife.angle != 0. {
-                for (label, value, range) in [
-                    ("Наклон", &mut knife.angle, -85. ..=85.),
-                    ("Ориентация", &mut knife.azimuth, -180. ..=180.),
-                ] {
-                    ui.horizontal(|ui| {
-                        ui.label(label);
-                        ui.add(
-                            egui::DragValue::new(value)
-                                .range(range)
-                                .speed(0.4)
-                                .suffix("°"),
-                        );
-                    });
-                }
+            ui.label("Поворот плоскости");
+            for (axis, label) in ["X", "Y", "Z"].into_iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.strong(label);
+                    if ui.button("−15°").on_hover_text(format!("Повернуть вокруг {label} на −15°")).clicked() {
+                        knife.turn(axis, -15.);
+                    }
+                    let mut angles = knife.angles();
+                    if ui.add(egui::DragValue::new(&mut angles[axis]).range(-180. ..=180.).speed(0.4).suffix("°")).changed() {
+                        knife.set_angles(angles);
+                    }
+                    if ui.button("+15°").on_hover_text(format!("Повернуть вокруг {label} на +15°")).clicked() {
+                        knife.turn(axis, 15.);
+                    }
+                });
+            }
+            if ui.button("Сбросить поворот").clicked() {
+                knife.rotation = glam::Quat::IDENTITY;
             }
         });
     }
@@ -2644,11 +2660,15 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 let ready = cut_ready || knife_ready;
                 let reviewed = self.live_edit.ready();
+                let cutting_plane = self.knife.is_some();
                 let apply = ui
                     .add_enabled(
-                        ready && !self.live_edit.calculating() && !self.live_edit.missed(),
+                        ready && !self.live_edit.commit
+                            && (cutting_plane || (!self.live_edit.calculating() && !self.live_edit.missed())),
                         chrome::primary(
-                            if reviewed {
+                            if cutting_plane {
+                                "Применить срез"
+                            } else if reviewed {
                                 "Применить"
                             } else {
                                 "Предпросмотр"
@@ -2659,10 +2679,14 @@ impl App {
                     .clicked();
                 let enter = !ui.ctx().wants_keyboard_input()
                     && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if ready && !self.live_edit.missed() && (apply || enter) {
+                if ready && (cutting_plane || !self.live_edit.missed()) && (apply || enter) {
                     self.live_edit.error = None;
                     self.live_edit.visible = true;
-                    self.live_edit.commit = reviewed;
+                    if cutting_plane {
+                        self.live_edit.request_apply();
+                    } else {
+                        self.live_edit.commit = reviewed;
+                    }
                     ui.ctx().request_repaint();
                 }
                 if ui.button("Отменить").clicked() {
@@ -2700,11 +2724,7 @@ impl App {
         let body = matches!(p.kind, model::Kind::Body { .. });
         let holes = p.holes.clone();
         let locked = p.locked;
-        let animated_source = p
-            .source
-            .as_ref()
-            .filter(|path| import::can_animate(path))
-            .map(|path| (path.clone(), p.texture_sources.clone().unwrap_or_default()));
+        let animated = self.animation_source(id).is_some();
         ui.label(RichText::new(&p.name).strong().size(17.));
         if !p.support_for.is_empty() {
             ui.weak("Опоры печати. После изменения положения модели постройте их заново.");
@@ -2736,14 +2756,12 @@ impl App {
             ))
             .color(palette.muted),
         );
-        if let Some((path, textures)) = animated_source {
+        if animated {
             if ui
                 .add_enabled(enabled, egui::Button::new("Просмотр анимации…"))
                 .clicked()
             {
-                let mut motion = motion::Motion::open(path, textures, ui.ctx().clone());
-                motion.attach(&self.project, id);
-                self.motion = Some(motion);
+                self.open_animation(id, ui.ctx());
             }
         }
         if let Some(texture) = self
@@ -3776,6 +3794,21 @@ impl App {
         }
     }
 
+    fn animation_source(&self, id: u32) -> Option<(&Path, import::TextureSources)> {
+        let part = self.project.part(id).ok()?;
+        let path = part.source.as_deref()?;
+        (part.has_animation != Some(false) && import::can_animate(path))
+            .then(|| (path, part.texture_sources.clone().unwrap_or_default()))
+    }
+
+    fn open_animation(&mut self, id: u32, ctx: &egui::Context) {
+        if let Some((path, textures)) = self.animation_source(id) {
+            let mut motion = motion::Motion::open(path.to_owned(), textures, ctx.clone());
+            motion.attach(&self.project, id);
+            self.motion = Some(motion);
+        }
+    }
+
     fn animation_viewport(&mut self, ui: &mut egui::Ui, palette: Theme) -> bool {
         let mut open = true;
         egui::TopBottomPanel::bottom("animation-timeline")
@@ -3786,6 +3819,18 @@ impl App {
         if !open {
             self.motion = None;
             return false;
+        }
+        if let Some((targets, edits)) = self.motion.as_mut().and_then(motion::Motion::take_edits) {
+            let mut project = self.project.clone();
+            for id in targets {
+                if let Ok(part) = project.get(id) {
+                    part.animation_edits = edits.clone();
+                }
+            }
+            let motion = self.motion.take();
+            self.replace(project);
+            self.motion = motion;
+            self.set_status("Изменения клипов применены к проекту");
         }
         let mut fit = false;
         ui.horizontal(|ui| {

@@ -692,6 +692,56 @@ pub fn mesh(solid: &Manifold) -> Result<Mesh> {
     Ok(mesh)
 }
 
+pub fn split_surface(input: &Mesh, normal: V3, offset: f32) -> Result<(Mesh, Mesh)> {
+    input.ensure_finite()?;
+    let mut positive = Mesh::default();
+    let mut negative = Mesh::default();
+    let mut both_sides = [false; 2];
+    for &triangle in &input.tris {
+        let distances = triangle.map(|point| dot(normal, point) - offset);
+        let above = distances.iter().any(|&distance| distance > 0.);
+        let below = distances.iter().any(|&distance| distance < 0.);
+        both_sides[0] |= above;
+        both_sides[1] |= below;
+        if !(above && below) {
+            if above || (!below && dot(normal, crate::model::normal(&triangle)) >= 0.) {
+                positive.tris.push(triangle);
+            } else {
+                negative.tris.push(triangle);
+            }
+            continue;
+        }
+        for (keep, output) in [(true, &mut positive), (false, &mut negative)] {
+            let mut polygon = Vec::with_capacity(4);
+            for i in 0..3 {
+                let j = (i + 1) % 3;
+                if distances[i] == 0. || (distances[i] > 0.) == keep {
+                    polygon.push(triangle[i]);
+                }
+                if (distances[i] > 0. && distances[j] < 0.) || (distances[i] < 0. && distances[j] > 0.) {
+                    let (a, b) = if distances[i] > 0. { (i, j) } else { (j, i) };
+                    let fraction = f64::from(distances[a]) / (f64::from(distances[a]) - f64::from(distances[b]));
+                    polygon.push(std::array::from_fn(|k| {
+                        let start = f64::from(triangle[a][k]);
+                        (f64::from(triangle[b][k]) - start).mul_add(fraction, start) as f32
+                    }));
+                }
+            }
+            for edge in polygon[1..].windows(2) {
+                let face = [polygon[0], edge[0], edge[1]];
+                if crate::model::normal(&face) != [0.; 3] {
+                    output.tris.push(face);
+                }
+            }
+        }
+    }
+    ensure!(both_sides == [true; 2] && !positive.tris.is_empty() && !negative.tris.is_empty(),
+        "Плоскость должна проходить сквозь деталь");
+    positive.ensure_finite()?;
+    negative.ensure_finite()?;
+    Ok((positive, negative))
+}
+
 pub fn dot(a: V3, b: V3) -> f32 {
     (0..3).map(|i| a[i] * b[i]).sum()
 }

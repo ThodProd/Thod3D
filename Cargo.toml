@@ -1,6 +1,6 @@
 [package]
 name = "thod3d"
-version = "0.1.12"
+version = "0.1.13"
 edition = "2021"
 
 [[bin]]
@@ -33,6 +33,7 @@ getrandom = "0.4"
 if-addrs = "0.14"
 qrcode = { version = "0.14", default-features = false }
 tiny_http = { version = "0.12", features = ["ssl-rustls"] }
+rcgen = "0.14"
 base64 = "0.22"
 schemars = "0.8"
 bytemuck = "1"

@@ -42,6 +42,8 @@ pub enum Icon {
     Align,
     Supports,
     Catalog,
+    Animation,
+    Texture,
 }
 
 pub fn icon_button(
@@ -83,6 +85,16 @@ pub fn icon_button(
             .rect_stroke(response.rect, 8., Stroke::new(2.0_f32, theme.accent));
     }
     response.on_hover_text(name)
+}
+
+pub fn icon_menu(ui: &mut egui::Ui, icon: Icon, label: &str, theme: Theme, contents: impl FnOnce(&mut egui::Ui)) {
+    let menu = egui::menu::menu_custom_button(
+        ui, egui::Button::new("").min_size(egui::vec2(40., 40.)).rounding(8.), contents,
+    );
+    menu.response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
+    let color = if menu.inner.is_some() || menu.response.hovered() { theme.accent } else { theme.text };
+    paint_icon(ui.painter(), menu.response.rect.center(), icon, color);
+    menu.response.on_hover_text(label);
 }
 
 pub fn tool_button(
@@ -221,6 +233,16 @@ fn paint_icon(painter: &egui::Painter, center: Pos2, icon: Icon, color: Color32)
         painter.rect_stroke(Rect::from_min_max(point(a), point(b)), r, stroke);
     };
     match icon {
+        Icon::Animation => {
+            rect([-9., -7.], [9., 7.], 2.);
+            line(&[[-2., -3.5], [4., 0.], [-2., 3.5], [-2., -3.5]]);
+        }
+        Icon::Texture => {
+            rect([-8., -8.], [8., 8.], 2.);
+            for [x, y] in [[-6., -6.], [0., 0.]] {
+                painter.rect_filled(Rect::from_min_max(point([x, y]), point([x + 6., y + 6.])), 0., color);
+            }
+        }
         Icon::Create => {
             painter.circle_stroke(center, 8., stroke);
             line(&[[-4., 0.], [4., 0.]]);

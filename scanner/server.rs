@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs,
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     net::{Ipv4Addr, SocketAddrV4},
     path::{Path, PathBuf},
     sync::{
@@ -18,6 +18,16 @@ use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 const MAX_FRAME: usize = 16 * 1024 * 1024;
 const MAX_FRAMES: usize = 600;
 const MAX_BYTES: u64 = 3 * 1024 * 1024 * 1024;
+pub(super) const MIN_PHOTOS: usize = 6;
+const MAX_VIDEO: u64 = 512 * 1024 * 1024;
+const MAX_CHUNK: usize = 2 * 1024 * 1024;
+
+#[derive(Serialize, Clone, Copy)]
+pub(super) struct Video {
+    pub bytes: u64,
+    total: u64,
+    pub complete: bool,
+}
 
 #[derive(Serialize, Clone)]
 pub(super) struct Photo {
@@ -32,9 +42,24 @@ pub(super) struct State {
     pub device: String,
     pub mode: String,
     pub photos: BTreeMap<String, Photo>,
+    pub videos: BTreeMap<String, Video>,
     pub bytes: u64,
     pub finished: bool,
+    pub revision: u64,
     pub pending: usize,
+}
+
+impl State {
+    pub fn ready(&self) -> bool {
+        self.photos.len() >= MIN_PHOTOS || self.videos.values().any(|clip| clip.complete)
+    }
+
+    fn finish(&mut self) {
+        if !self.finished {
+            self.finished = true;
+            self.revision += 1;
+        }
+    }
 }
 
 pub(super) struct Tls {
@@ -88,6 +113,8 @@ impl Session {
             .join(&token[..20]);
         let photos = folder.join("photos");
         fs::create_dir_all(&photos)?;
+        let videos = folder.join("videos");
+        fs::create_dir_all(&videos)?;
         let bind = SocketAddrV4::new(ip, 0);
         let (server, origin) = if let Some(tls) = tls {
             ensure!(
@@ -132,7 +159,7 @@ impl Session {
                     Ok(None) => continue,
                     Err(_) => break,
                 };
-                respond(request, &prefix, &photos, &shared);
+                respond(request, &prefix, &photos, &videos, &shared);
                 ctx.request_repaint();
             }
         });
@@ -145,7 +172,7 @@ impl Session {
     }
 }
 
-fn respond(mut request: Request, prefix: &str, folder: &Path, shared: &Mutex<State>) {
+fn respond(mut request: Request, prefix: &str, folder: &Path, videos: &Path, shared: &Mutex<State>) {
     let path = request.url().split('?').next().unwrap_or_default();
     let Some(route) = path.strip_prefix(prefix).map(str::to_owned) else {
         let _ = request.respond(Response::from_string("Сессия недоступна").with_status_code(404));
@@ -180,10 +207,10 @@ fn respond(mut request: Request, prefix: &str, folder: &Path, shared: &Mutex<Sta
         }
         (&Method::Post, "finish") => {
             let mut state = shared.lock().unwrap();
-            if state.photos.len() < 12 {
-                message(422, "Для реконструкции нужно хотя бы 12 разных кадров")
+            if !state.ready() {
+                message(422, &format!("Добавьте видео или хотя бы {MIN_PHOTOS} разных фотографий"))
             } else {
-                state.finished = true;
+                state.finish();
                 json(200, &*state)
             }
         }
@@ -198,6 +225,26 @@ fn respond(mut request: Request, prefix: &str, folder: &Path, shared: &Mutex<Sta
                 Ok(photo) => json(200, &photo),
                 Err(error) => message(422, &format!("{error:#}")),
             }
+        }
+        (&Method::Post, route) if route.starts_with("video/") && valid_id(&route[6..]) => {
+            match receive_video(&mut request, videos, shared, &route[6..]) {
+                Ok(video) => json(200, &video),
+                Err(error) => message(422, &format!("{error:#}")),
+            }
+        }
+        (&Method::Delete, route) if route.starts_with("video/") && valid_id(&route[6..]) => {
+            let id = &route[6..];
+            let mut state = shared.lock().unwrap();
+            if state.videos.get(id).is_some_and(|video| !video.complete) {
+                if let Err(error) = fs::remove_file(videos.join(format!("{id}.part"))) {
+                    if error.kind() != std::io::ErrorKind::NotFound {
+                        let _ = request.respond(message(500, "Не удалось удалить незавершённое видео"));
+                        return;
+                    }
+                }
+                state.videos.remove(id);
+            }
+            json(200, &*state)
         }
         (&Method::Delete, route) if route.starts_with("frame/") && valid_id(&route[6..]) => {
             let id = &route[6..];
@@ -247,11 +294,60 @@ fn valid_id(id: &str) -> bool {
     (8..=48).contains(&id.len()) && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
 }
 
-fn photo_path(folder: &Path, id: &str, mime: &str) -> PathBuf {
+pub(super) fn photo_path(folder: &Path, id: &str, mime: &str) -> PathBuf {
     folder.join(format!(
         "{id}.{}",
         if mime == "image/jpeg" { "jpg" } else { "png" }
     ))
+}
+
+fn receive_video(
+    request: &mut Request,
+    folder: &Path,
+    shared: &Mutex<State>,
+    id: &str,
+) -> Result<Video> {
+    let length = request.body_length().context("Неизвестный размер блока видео")?;
+    ensure!((1..=MAX_CHUNK).contains(&length), "Неверный размер блока видео");
+    let number = |name: &'static str| -> Result<u64> {
+        let header = request.headers().iter().find(|h| h.field.equiv(name))
+            .context("В запросе отсутствует размер или позиция блока видео")?;
+        Ok(header.value.as_str().parse()?)
+    };
+    let offset = number("X-Video-Offset")?;
+    let total = number("X-Video-Length")?;
+    ensure!((1..=MAX_VIDEO).contains(&total), "Размер видео должен быть до 512 МиБ");
+    ensure!(offset <= total && length as u64 <= total - offset, "Неверная позиция блока видео");
+    let mut bytes = Vec::with_capacity(length);
+    request.as_reader().take(length as u64).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() == length, "Блок видео передан не полностью");
+
+    let mut state = shared.lock().unwrap();
+    let mut video = state.videos.get(id).copied().unwrap_or(Video {
+        bytes: 0, total, complete: false,
+    });
+    ensure!(video.total == total, "Размер видео изменился");
+    if offset < video.bytes {
+        ensure!(offset + length as u64 <= video.bytes, "Блок перекрывает конец видео");
+        return Ok(video);
+    }
+    ensure!(offset == video.bytes && !state.finished, "Съёмка завершена или пропущен блок видео");
+    ensure!(state.videos.contains_key(id) || state.videos.len() < 4, "Не более четырёх видео в сессии");
+    let partial = folder.join(format!("{id}.part"));
+    let mut file = fs::OpenOptions::new().create(true).truncate(false).write(true).open(&partial)?;
+    // A failed write or rename can be retried from the last acknowledged offset.
+    file.set_len(offset)?;
+    file.seek(SeekFrom::Start(offset))?;
+    file.write_all(&bytes)?;
+    drop(file);
+    video.bytes += length as u64;
+    if video.bytes == total {
+        fs::rename(&partial, folder.join(format!("{id}.video")))?;
+        video.complete = true;
+        state.finish();
+    }
+    state.videos.insert(id.into(), video);
+    Ok(video)
 }
 
 fn thumbnail(folder: &Path, photo: &Photo) -> Result<Vec<u8>> {
@@ -413,6 +509,29 @@ mod tests {
         assert!(state.photos.contains_key("first-photo"));
         assert_eq!(state.bytes, png.len() as u64);
         assert!(session.folder.join("photos/first-photo.png").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn video_upload_retries_without_duplicating_bytes_and_starts_when_complete() -> Result<()> {
+        let session = Session::start(Ipv4Addr::LOCALHOST, None, eframe::egui::Context::default())?;
+        let route = format!("{}video/clip-0001", session.address);
+        let send = |offset: &str, body: &[u8]| {
+            ureq::post(&route).header("X-Video-Offset", offset)
+                .header("X-Video-Length", "6").send(body)
+        };
+        assert!(ureq::post(format!("{}finish", session.address)).send_empty().is_err());
+        assert!(send("3", b"def").is_err());
+        send("0", b"abc")?;
+        send("0", b"abc")?;
+        assert!(!session.state.lock().unwrap().finished);
+        send("3", b"def")?;
+        send("3", b"def")?;
+        let state = session.state.lock().unwrap();
+        assert!(state.finished && state.ready());
+        assert_eq!(state.revision, 1);
+        assert_eq!(fs::read(session.folder.join("videos/clip-0001.video"))?, b"abcdef");
+        assert!(!session.folder.join("videos/clip-0001.part").exists());
         Ok(())
     }
 }

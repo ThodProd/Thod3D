@@ -24,7 +24,7 @@
         </select>
       </label>
       <p id="guide"></p>
-      <label>Разрешение видео
+      <label id="live-quality">Разрешение живой камеры
         <select id="quality"><option value="1920">Высокое · 1920 px</option><option value="2560">Детальное · 2560 px</option><option value="1280">Экономное · 1280 px</option></select>
       </label>
       <div class="actions">
@@ -34,13 +34,14 @@
         <label class="file primary" id="record">Снять одно видео<input type="file" id="record-video" accept="video/*" capture="environment"></label>
         <label class="file">Выбрать видео<input type="file" id="choose-video" accept="video/*"></label>
       </div>
-      <p>Запишите 25–45 секунд. Сканер сам выберет резкие кадры из видео.</p>
+      <p>Запишите 25–45 секунд. После передачи Thod3D обработает видео на компьютере.</p>
       <div id="clip-progress" class="clip-progress" hidden>
-        <progress id="clip-bar" max="1" value="0" aria-label="Выбор кадров из видео"></progress>
-        <button id="cancel-clip">Остановить выбор кадров</button>
+        <progress id="clip-bar" max="1" value="0" aria-label="Передача видео на компьютер"></progress>
+        <button id="cancel-clip">Отменить передачу</button>
       </div>
       <details class="manual">
-        <summary>Ручная съёмка</summary>
+        <summary>Съёмка и загрузка фотографий</summary>
+        <p>Начните с 6 разных ракурсов. Соседние снимки должны захватывать общие детали объекта.</p>
         <div class="actions">
           <button id="shot" disabled>Снять кадр</button>
           <label class="file">Снять фото<input type="file" id="photos" accept="image/*" capture="environment"></label>
