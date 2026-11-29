@@ -42,11 +42,11 @@ impl Quality {
             Self::Fine => "HIGH",
         }
     }
-    fn face_ratio(self) -> &'static str {
+    fn mesh_budget(self, faces: usize) -> usize {
         match self {
-            Self::Fast => "0.35",
-            Self::Balanced => "0.65",
-            Self::Fine => "1",
+            Self::Fast => faces.saturating_mul(35).div_ceil(100).min(300_000),
+            Self::Balanced => faces.saturating_mul(65).div_ceil(100).min(600_000),
+            Self::Fine => faces.min(950_000),
         }
     }
 }
@@ -183,7 +183,7 @@ fn prepare_engine(status: &impl Fn(String), cancelled: &AtomicBool) -> Result<Pa
         if total - reported >= 4 * 1024 * 1024 {
             reported = total;
             status(format!(
-                "COLMAP · {} из {} МиБ",
+                "Загрузка COLMAP · {}/{}",
                 total / 1048576,
                 COLMAP_SIZE / 1048576
             ));
@@ -278,6 +278,24 @@ impl Job {
         });
     }
 
+    pub fn rebuild(
+        self,
+        source: PathBuf,
+        send: Sender<Event>,
+        ctx: eframe::egui::Context,
+        cancelled: Arc<AtomicBool>,
+    ) {
+        std::thread::spawn(move || {
+            let status = |text| notify(&send, &ctx, Event::Status(text));
+            let result = (|| {
+                let work = tempfile::Builder::new().prefix("reconstruction-").tempdir_in(&self.folder)?.keep();
+                self.finish_mesh(&source.join("scene/dense"), &work, self.mesher.args().1, &status, &cancelled)
+                    .with_context(|| format!("Журнал: {}", work.join("colmap.log").display()))
+            })().map_err(|e| format!("{e:#}"));
+            notify(&send, &ctx, Event::Finished(result));
+        });
+    }
+
     fn run(&self, status: &impl Fn(String), cancelled: &AtomicBool) -> Result<PathBuf> {
         let work = tempfile::Builder::new()
             .prefix("reconstruction-")
@@ -360,10 +378,12 @@ impl Job {
             .map(|entry| entry.path())
             .filter(|dir| dir.is_dir())
             .collect::<Vec<_>>();
-        let mesh = models.iter().map(|dir| dir.join(mesh_name))
+        let alternate = if mesh_name == "meshed-delaunay.ply" { "meshed-poisson.ply" } else { "meshed-delaunay.ply" };
+        let find = |name| models.iter().map(|dir| dir.join(name))
             .filter_map(|path| ply_counts(&path).and_then(|(_, faces)| (faces > 0).then_some((faces, path))))
             .max_by_key(|(faces, _)| *faces)
             .map(|(_, path)| path);
+        let mesh = find(mesh_name).or_else(|| find(alternate));
         let (mesh, reconstruction) = if let Some(mesh) = mesh {
             let folder = mesh.parent().context("Нет папки поверхности")?.to_owned();
             (mesh, folder)
@@ -386,24 +406,30 @@ impl Job {
             }
             fallback.context("Облако точек слишком разрежено для поверхности. Снимите объект ближе и с большим перекрытием ракурсов")?
         };
+        let (vertices, faces) = ply_counts(&mesh).context("Не удалось прочитать сетку скана")?;
+        let target = self.quality.mesh_budget(faces).max(faces.min(16));
         let mut source = mesh;
-        if self.quality != Quality::Fine {
-            let reduced = work.join("reduced.ply");
+        if faces > target || vertices > 1_500_000 {
+            let mut simplified = None;
+            for goal in [target, target / 2] {
+            let reduced = work.join(format!("reduced-{goal}.ply"));
             let mut command = self.command("mesh_simplifier");
             command
                 .arg("--input_path")
                 .arg(&source)
                 .arg("--output_path")
                 .arg(&reduced)
-                .args([
-                    "--MeshSimplification.target_face_ratio",
-                    self.quality.face_ratio(),
-                ]);
+                .arg("--MeshSimplification.target_face_ratio")
+                .arg(format!("{:.9}", goal.max(1) as f64 / faces as f64));
             let reduced_ok = run(&mut command, &log, cancelled, status, "Оптимизация сетки");
             ensure!(!cancelled.load(Ordering::Acquire), "Обработка отменена");
-            if reduced_ok.is_ok() && ply_counts(&reduced).is_some_and(|(_, faces)| faces > 0) {
-                source = reduced;
+            if reduced_ok.is_ok() && usable_mesh(&reduced) {
+                simplified = Some(reduced);
+                break;
             }
+            }
+            source = simplified.or_else(|| usable_mesh(&source).then_some(source))
+                .context("Не удалось упростить сетку для редактора. Исходная поверхность сохранена в папке скана")?;
         }
         for (folder, scale, visibility) in [("result", "1", "3"), ("result-retry", "0.5", "1")] {
             let textured = work.join(folder);
@@ -414,7 +440,7 @@ impl Job {
             let result = run(&mut command, &log, cancelled, status, "UV-развёртка и проекция фотографий");
             ensure!(!cancelled.load(Ordering::Acquire), "Обработка отменена");
             let output = textured.join("mesh.ply");
-            if result.is_ok() && ply_counts(&output).is_some_and(|(_, faces)| faces > 0)
+            if result.is_ok() && usable_mesh(&output)
                 && image::ImageReader::open(textured.join("texture.png")).ok().and_then(|reader| reader.into_dimensions().ok()).is_some()
             {
                 return Ok(output);
@@ -433,6 +459,10 @@ impl Job {
         command.arg(name);
         command
     }
+}
+
+fn usable_mesh(path: &Path) -> bool {
+    ply_counts(path).is_some_and(|(vertices, faces)| (1..=1_500_000).contains(&vertices) && (1..=1_100_000).contains(&faces))
 }
 
 fn ply_counts(path: &Path) -> Option<(usize, usize)> {
@@ -506,7 +536,11 @@ fn extract_frames(
     let group = if files.len() >= 30 { 2 } else { 1 };
     let mut previous: Option<image::GrayImage> = None;
     let mut count = 0;
-    for candidates in files.chunks(group) {
+    let groups = files.len().div_ceil(group);
+    for (index, candidates) in files.chunks(group).enumerate() {
+        if index % 4 == 0 {
+            status(format!("Отбор кадров · {index}/{groups}"));
+        }
         ensure!(!cancelled.load(Ordering::Acquire), "Обработка отменена");
         let mut best = None;
         for path in candidates {
@@ -579,7 +613,7 @@ fn run(
         }
         if let Ok(line) = progress_line(log, &mut seen) {
             if let Some(line) = line {
-                status(format!("{label} · {line}"));
+                status(line);
             }
         }
         std::thread::sleep(Duration::from_millis(400));
@@ -602,8 +636,7 @@ fn progress_line(path: &Path, seen: &mut u64) -> Result<Option<String>> {
         return Ok(text
             .lines()
             .rev()
-            .find(|line| !line.trim().is_empty())
-            .map(|line| line.trim().chars().take(140).collect()));
+            .find_map(super::progress::colmap_status));
     }
     Ok(None)
 }
@@ -623,6 +656,28 @@ fn cancel(process: &mut Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_quality_caps_dense_meshes_before_texturing() {
+        assert_eq!(Quality::Balanced.mesh_budget(3_483_992), 600_000);
+        assert_eq!(Quality::Fine.mesh_budget(3_483_992), 950_000);
+        assert_eq!(Quality::Fast.mesh_budget(3_483_992), 300_000);
+        assert_eq!(Quality::Balanced.mesh_budget(20_000), 13_000);
+    }
+
+    #[test]
+    #[ignore = "requires the recovered dense PLY fixture"]
+    fn optimized_photo_scan_can_be_applied_with_texture() -> Result<()> {
+        let file = PathBuf::from(std::env::var_os("THOD3D_TEST_OPTIMIZED_SCAN").context("Missing PLY")?);
+        let (_, faces) = ply_counts(&file).context("Missing face count")?;
+        assert_eq!(faces, 599_942);
+        assert!(usable_mesh(&file));
+        let mut project = crate::commands::Project::default();
+        crate::import::import(&mut project, &file, 1.)?;
+        assert_eq!(project.parts[0].mesh.tris.len(), faces);
+        assert!(project.parts[0].render_texture().is_some());
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires COLMAP and a dense workspace with an empty Poisson result"]

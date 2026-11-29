@@ -13,6 +13,7 @@ use std::{
 
 mod camera_tls;
 mod export;
+mod progress;
 mod reconstruct;
 mod server;
 
@@ -34,17 +35,15 @@ pub struct Scanner {
     mesher: Mesher,
     status: String,
     job: Option<(mpsc::Receiver<Event>, Arc<AtomicBool>)>,
+    timing: Option<progress::Progress>,
     result: Option<PathBuf>,
     preview: Option<Project>,
     preview_pending: Option<mpsc::Receiver<anyhow::Result<Project>>>,
     camera: Camera,
-    auto_started: bool,
     started_revision: u64,
     local_photos: Vec<PathBuf>,
     local_videos: Vec<PathBuf>,
-    reconstruct_local: bool,
-    imported: bool,
-    export_format: usize,
+    recovery: Option<PathBuf>,
     exporting: Option<mpsc::Receiver<anyhow::Result<()>>>,
 }
 
@@ -76,13 +75,7 @@ impl Scanner {
         self.live_qr = None;
         self.show_live_qr = false;
         self.session = Some(session);
-        self.result = None;
-        self.preview = None;
-        self.preview_pending = None;
-        self.auto_started = false;
         self.started_revision = 0;
-        self.imported = false;
-        self.status = "Откройте QR-код камерой телефона в той же сети Wi-Fi.".into();
         if self.secure {
             self.enable_browser_camera(ctx)?;
         }
@@ -121,6 +114,7 @@ impl Scanner {
         let (send, receive) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         self.job = Some((receive, cancel.clone()));
+        self.timing = Some(progress::Progress::new());
         (send, cancel)
     }
 
@@ -142,7 +136,6 @@ impl Scanner {
         };
         if let Err(error) = fs::create_dir_all(&folder) {
             self.status = format!("Не удалось открыть папку сканера: {error}");
-            self.reconstruct_local = false;
             return;
         }
         let work = reconstruct::Job {
@@ -155,16 +148,15 @@ impl Scanner {
             mesher: self.mesher,
         };
         let (send, cancel) = self.job();
-        self.auto_started = true;
-        if local {
-            self.reconstruct_local = false;
-        }
         self.result = None;
         self.preview = None;
         self.preview_pending = None;
-        self.imported = false;
         self.status = "Запускается 3D-реконструкция…".into();
-        work.start(send, ctx.clone(), cancel);
+        if let Some(source) = self.recovery.clone().filter(|_| local) {
+            work.rebuild(source, send, ctx.clone(), cancel);
+        } else {
+            work.start(send, ctx.clone(), cancel);
+        }
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
@@ -181,9 +173,15 @@ impl Scanner {
             let mut keep = true;
             for event in receiver.try_iter() {
                 match event {
-                    Event::Status(status) => self.status = status,
+                    Event::Status(status) => {
+                        if let Some(timing) = &mut self.timing {
+                            timing.update(&status);
+                        }
+                        self.status = status;
+                    }
                     Event::Installed(result) => {
                         keep = false;
+                        self.timing = None;
                         match result {
                             Ok(path) => {
                                 self.engine = Some(path);
@@ -205,6 +203,9 @@ impl Scanner {
                                 };
                                 let (send, recv) = mpsc::channel();
                                 self.preview_pending = Some(recv);
+                                if let Some(timing) = &mut self.timing {
+                                    timing.update("Подготовка предпросмотра");
+                                }
                                 let ctx = ctx.clone();
                                 std::thread::spawn(move || {
                                     let mut project = Project::default();
@@ -217,7 +218,10 @@ impl Scanner {
                                     ctx.request_repaint();
                                 });
                             }
-                            Err(error) => self.status = error,
+                            Err(error) => {
+                                self.timing = None;
+                                self.status = error;
+                            }
                         }
                     }
                 }
@@ -233,13 +237,19 @@ impl Scanner {
                     self.camera.frame(&project, false);
                     self.preview = Some(project);
                     self.preview_pending = None;
+                    self.timing = None;
                 }
                 Ok(Err(error)) => {
                     self.status = format!("Сетка сохранена, предпросмотр недоступен: {error:#}");
                     self.preview_pending = None;
-                    self.imported = true;
+                    self.timing = None;
                 }
-                Err(_) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.preview_pending = None;
+                    self.timing = None;
+                    self.status = "Предпросмотр прерван. Сетка сохранена в папке скана.".into();
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
     }
@@ -252,89 +262,144 @@ impl Scanner {
         renderer: Option<&Renderer>,
     ) -> Option<PathBuf> {
         self.poll(ctx);
-        if self.engine.is_some() && self.job.is_none() {
-            let mobile = self.session.as_ref().is_some_and(|session| session.received_new_scan(self.started_revision));
-            if mobile || self.reconstruct_local {
-                self.start_reconstruction(ctx, !mobile);
-            }
-        }
-        let mut import = if !self.imported && ready && self.preview.is_some() {
-            self.imported = true;
-            self.result.clone()
-        } else {
-            None
-        };
-        if !self.open {
-            return import;
-        }
-        if self.engine.as_ref().is_none_or(|path| !path.is_file()) {
+        if self.open && self.engine.as_ref().is_none_or(|path| !path.is_file()) {
             self.engine = reconstruct::engine();
         }
+        let processing = self.job.is_some() || self.preview_pending.is_some();
+        let mobile_ready = self.session.as_ref().is_some_and(|session| session.received_new_scan(self.started_revision));
+        if !processing && self.result.is_none() && !self.has_local_input() && mobile_ready && self.engine.is_some() {
+            self.start_reconstruction(ctx, false);
+        }
+        if !self.open {
+            return None;
+        }
+        let mut apply = None;
         let mut open = self.open;
         egui::Window::new("3D-сканирование")
             .open(&mut open)
-            .default_width(690.)
-            .min_width(480.)
-            .default_height(515.)
-            .min_height(260.)
+            .default_size([600., 430.])
+            .min_size([430., 230.])
             .max_height((ctx.screen_rect().height() * 0.82).max(280.))
             .resizable(true)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    ui.heading("Сканирование телефоном");
-                    self.connection(ui, theme);
-                    ui.separator();
-                    self.reconstruction(ui, theme);
-                    if let (Some(path), Some(project)) = (&self.result, &self.preview) {
-                        ui.separator();
-                        ui.heading("Результат");
-                        let (response, painter) = ui.allocate_painter(egui::vec2(ui.available_width(), 260.), egui::Sense::drag());
-                        if response.dragged() { self.camera.orbit(ui.input(|i| i.pointer.delta()), false); }
-                        if response.hovered() {
-                            let delta = ui.input(|i| i.smooth_scroll_delta.y);
-                            self.camera.distance = (self.camera.distance * (-delta * 0.002).exp()).clamp(0.1, 1e7);
-                        }
-                        painter.rect_filled(response.rect, 7., theme.scene);
-                        crate::scene::draw(&painter, response.rect, project, theme, &self.camera, None, None, renderer, None);
-                        ui.horizontal_wrapped(|ui| {
-                            if ui.add_enabled(ready && import.is_none(), egui::Button::new("Импортировать ещё раз…")).clicked() {
-                                import = Some(path.clone());
-                            }
-                            egui::ComboBox::from_id_salt("scan-export-format")
-                                .selected_text(export::FORMATS[self.export_format].1)
-                                .show_ui(ui, |ui| {
-                                    for (index, (_, label)) in export::FORMATS.iter().enumerate() {
-                                        ui.selectable_value(&mut self.export_format, index, *label);
-                                    }
-                                });
-                            if ui.add_enabled(self.exporting.is_none(), egui::Button::new("Экспорт…")).clicked() {
-                                let (extension, label) = export::FORMATS[self.export_format];
-                                if let (Some(part), Some(output)) = (project.parts.first(), rfd::FileDialog::new()
-                                    .add_filter(label, &[extension]).set_file_name(format!("Скан.{extension}")).save_file())
-                                {
-                                    let output = crate::with_extension(output, extension);
-                                    let (send, receive) = mpsc::channel();
-                                    self.exporting = Some(receive);
-                                    self.status = "Экспортируется 3D-модель…".into();
-                                    let part = part.clone();
-                                    let path = path.clone();
-                                    let ctx = ctx.clone();
-                                    std::thread::spawn(move || {
-                                        let _ = send.send(export::save(&part, &path, &output, extension));
-                                        ctx.request_repaint();
-                                    });
-                                }
-                            }
-                        });
-                        ui.weak("Масштаб фотограмметрии условный. После импорта откалибруйте его по известному размеру.");
+                    if self.job.is_some() || self.preview_pending.is_some() {
+                        self.processing(ui);
+                    } else if self.preview.is_some() {
+                        apply = self.result_panel(ui, theme, ready, renderer);
+                    } else {
+                        self.reconstruction(ui, theme);
                     }
-                    if !self.status.is_empty() { ui.label(&self.status); }
+                    if self.timing.is_none() && !self.status.is_empty() {
+                        ui.add_space(6.);
+                        ui.label(&self.status);
+                    }
                 });
             });
-        self.open = open;
-        import
+        self.open = open && apply.is_none();
+        apply
     }
 
+    fn processing(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Обработка скана");
+        let cancelling = self.job.as_ref().is_some_and(|(_, cancel)| cancel.load(Ordering::Acquire));
+        ui.horizontal_wrapped(|ui| {
+            ui.spinner();
+            let label = if cancelling {
+                "Останавливаем обработку…"
+            } else if self.preview_pending.is_some() {
+                "Подготовка предпросмотра…"
+            } else {
+                self.status.as_str()
+            };
+            ui.label(label);
+        });
+        if let Some(timing) = &self.timing {
+            ui.horizontal_wrapped(|ui| {
+                ui.weak(format!("Прошло {}", timing.elapsed()));
+                if let Some(remaining) = timing.estimate() {
+                    ui.weak(format!("До конца этапа ≈ {remaining}"));
+                } else if timing.fraction().is_none_or(|fraction| fraction < 1.) {
+                    ui.weak("Остаток времени уточняется");
+                }
+            });
+            if self.preview_pending.is_none() {
+                if let Some(fraction) = timing.fraction() {
+                    ui.add(egui::ProgressBar::new(fraction).show_percentage());
+                }
+            }
+        }
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+        if ui.add_enabled(!cancelling, egui::Button::new("Отменить")).clicked() {
+            if let Some((_, cancel)) = &self.job {
+                cancel.store(true, Ordering::Release);
+            } else {
+                self.preview_pending = None;
+                self.result = None;
+                self.timing = None;
+                self.status = "Предпросмотр отменён. Сетка сохранена в папке скана.".into();
+            }
+        }
+    }
+
+    fn result_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        theme: Theme,
+        ready: bool,
+        renderer: Option<&Renderer>,
+    ) -> Option<PathBuf> {
+        let project = self.preview.as_ref()?;
+        let path = self.result.as_ref()?;
+        ui.heading("Готовая модель");
+        let faces = project.parts.iter().map(|part| part.mesh.tris.len()).sum::<usize>();
+        ui.weak(format!("Граней: {faces}"));
+        let height = (ui.ctx().screen_rect().height() * 0.32).clamp(180., 320.);
+        let (response, painter) = ui.allocate_painter(egui::vec2(ui.available_width(), height), egui::Sense::drag());
+        if response.dragged() {
+            self.camera.orbit(ui.input(|i| i.pointer.delta()), false);
+        }
+        if response.hovered() {
+            let delta = ui.input(|i| i.smooth_scroll_delta.y);
+            self.camera.distance = (self.camera.distance * (-delta * 0.002).exp()).clamp(0.1, 1e7);
+        }
+        painter.rect_filled(response.rect, 7., theme.scene);
+        crate::scene::draw(&painter, response.rect, project, theme, &self.camera, None, None, renderer, None);
+        let mut apply = false;
+        let mut discard = false;
+        ui.horizontal_wrapped(|ui| {
+            apply = ui.add_enabled(ready, chrome::primary("Применить", theme)).on_hover_text("Добавить модель в текущий проект").clicked();
+            discard = ui.button("Отменить").on_hover_text("Закрыть результат. Файлы скана сохраняются.").clicked();
+            ui.add_enabled_ui(self.exporting.is_none(), |ui| {
+                ui.menu_button("Сохранить как…", |ui| {
+                    for &(extension, label) in export::FORMATS {
+                        if !ui.button(label).clicked() { continue; }
+                        ui.close_menu();
+                        let Some(part) = project.parts.first().cloned() else { continue };
+                        let Some(output) = rfd::FileDialog::new()
+                            .add_filter(label, &[extension]).set_file_name(format!("Скан.{extension}")).save_file() else { continue };
+                        let output = crate::with_extension(output, extension);
+                        let (send, receive) = mpsc::channel();
+                        self.exporting = Some(receive);
+                        self.status = "Сохраняем модель…".into();
+                        let path = path.clone();
+                        let ctx = ui.ctx().clone();
+                        std::thread::spawn(move || {
+                            let _ = send.send(export::save(&part, &path, &output, extension));
+                            ctx.request_repaint();
+                        });
+                    }
+                });
+            });
+        });
+        if apply || discard {
+            self.preview = None;
+            self.status = if apply { "Модель добавляется в проект." } else { "Модель сохранена в папке скана." }.into();
+            let result = self.result.take();
+            if apply { return result; }
+        }
+        None
+    }
     fn connection(&mut self, ui: &mut egui::Ui, theme: Theme) {
         if let Some(session) = &self.session {
             let state = session.status();
@@ -545,61 +610,117 @@ impl Scanner {
         };
     }
 
+    fn has_local_input(&self) -> bool {
+        self.recovery.is_some() || !self.local_photos.is_empty() || !self.local_videos.is_empty()
+    }
+
     fn reconstruction(&mut self, ui: &mut egui::Ui, theme: Theme) {
-        ui.heading("Реконструкция");
-        if let Some((_, cancel)) = &self.job {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                if ui.button("Отменить").clicked() {
-                    cancel.store(true, Ordering::Release);
-                }
-            });
-            return;
-        }
+        ui.heading("Исходные материалы");
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Открыть видео…").clicked() {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Видео", &["mp4", "mov", "m4v", "webm", "mkv", "avi", "mts"])
-                    .pick_file()
-                {
-                    self.local_photos.clear();
-                    self.local_videos = vec![path];
-                    self.reconstruct_local = true;
-                    self.status = if self.engine.is_none() {
-                        "Видео выбрано. Укажите или установите COLMAP для запуска.".into()
-                    } else {
-                        "Подготовка видео…".into()
-                    };
-                }
-            }
-            if ui.button("Открыть фотографии…").clicked() {
-                if let Some(paths) = rfd::FileDialog::new()
-                    .add_filter("Фотографии", &["jpg", "jpeg", "png"]).pick_files()
-                {
+            if ui.button("Открыть фото…").clicked() {
+                if let Some(paths) = rfd::FileDialog::new().add_filter("Фотографии", &["jpg", "jpeg", "png"]).pick_files() {
                     self.local_photos = paths;
                     self.local_videos.clear();
-                    self.reconstruct_local = self.local_photos.len() >= server::MIN_PHOTOS;
-                    self.status = format!("Выбрано фото: {}. Для построения нужно от {} разных ракурсов.",
-                        self.local_photos.len(), server::MIN_PHOTOS);
+                    self.recovery = None;
+                    self.result = None;
+                    self.status.clear();
                 }
             }
-            if !self.local_videos.is_empty() || !self.local_photos.is_empty() {
-                if ui.button("Убрать файлы с ПК").clicked() {
-                    self.local_videos.clear();
+            if ui.button("Открыть видео…").clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Видео", &["mp4", "mov", "m4v", "webm", "mkv", "avi", "mts"]).pick_file() {
+                    self.local_videos = vec![path];
                     self.local_photos.clear();
-                    self.reconstruct_local = false;
-                }
-                if let Some(name) = self.local_videos.first().and_then(|path| path.file_name()) {
-                    ui.weak(name.to_string_lossy());
-                } else {
-                    ui.weak(format!("Фото с ПК: {}", self.local_photos.len()));
+                    self.recovery = None;
+                    self.result = None;
+                    self.status.clear();
                 }
             }
         });
-        if let Some(path) = &self.engine {
-            ui.weak("COLMAP готов · хранится между обновлениями").on_hover_text(path.display().to_string());
+        if let Some(path) = self.recovery.as_ref().or_else(|| self.local_videos.first()) {
+            let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+            ui.add(egui::Label::new(name).truncate()).on_hover_text(path.display().to_string());
+        } else if !self.local_photos.is_empty() {
+            ui.label(format!("Фото с ПК: {}", self.local_photos.len()));
+            if self.local_photos.len() < server::MIN_PHOTOS {
+                ui.weak(format!("Нужно от {} разных ракурсов.", server::MIN_PHOTOS));
+            }
+        } else if let Some(session) = &self.session {
+            let state = session.status();
+            if !state.photos.is_empty() || state.videos.values().any(|clip| clip.complete) {
+                ui.label(format!("Получено с телефона: {} фото, {} видео", state.photos.len(),
+                    state.videos.values().filter(|clip| clip.complete).count()));
+            }
         }
-        if ui.button(if self.engine.is_some() { "Сменить COLMAP…" } else { "Выбрать colmap.exe…" }).clicked() {
+        ui.collapsing("С телефона", |ui| self.connection(ui, theme));
+        ui.collapsing("Настройки обработки", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                egui::ComboBox::from_label("Качество").selected_text(self.quality.label()).show_ui(ui, |ui| {
+                    for quality in [Quality::Fast, Quality::Balanced, Quality::Fine] {
+                        ui.selectable_value(&mut self.quality, quality, quality.label());
+                    }
+                });
+                egui::ComboBox::from_label("Поверхность").selected_text(self.mesher.label()).show_ui(ui, |ui| {
+                    for mesher in [Mesher::Poisson, Mesher::Delaunay] {
+                        ui.selectable_value(&mut self.mesher, mesher, mesher.label());
+                    }
+                });
+            });
+            if ui.button("Обработать сохранённый скан…").on_hover_text("Выберите папку reconstruction-… с уже рассчитанной геометрией").clicked() {
+                let scan_folder = crate::project_file::data_dir().join("scan");
+                if let Some(path) = rfd::FileDialog::new().set_directory(scan_folder).pick_folder() {
+                    if path.join("scene/dense").is_dir() {
+                        self.local_photos.clear();
+                        self.local_videos.clear();
+                        self.result = None;
+                        self.recovery = Some(path);
+                        self.status.clear();
+                    } else {
+                        self.status = "Выберите папку reconstruction-… внутри нужной сессии скана.".into();
+                    }
+                }
+            }
+            if self.engine.is_some() {
+                self.select_engine(ui, "Сменить COLMAP…");
+            }
+        });
+
+        ui.separator();
+        if self.engine.is_none() {
+            ui.weak("Для построения модели нужен COLMAP CUDA.");
+            ui.horizontal_wrapped(|ui| {
+                if ui.add(chrome::primary("Установить COLMAP · 395 МиБ", theme)).clicked() {
+                    let (send, cancel) = self.job();
+                    self.status = "Загрузка COLMAP…".into();
+                    reconstruct::install(send, ui.ctx().clone(), cancel);
+                }
+                self.select_engine(ui, "Указать COLMAP…");
+            });
+            return;
+        }
+
+        let local = self.has_local_input();
+        let ready = if local {
+            self.recovery.is_some() || self.local_photos.len() >= server::MIN_PHOTOS || !self.local_videos.is_empty()
+        } else {
+            self.session.as_ref().is_some_and(server::Session::ready)
+        };
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(ready, chrome::primary("Обработать", theme)).clicked() {
+                self.start_reconstruction(ui.ctx(), local);
+            }
+            if local && ui.button("Отменить").on_hover_text("Очистить выбор файлов").clicked() {
+                self.local_videos.clear();
+                self.local_photos.clear();
+                self.recovery = None;
+                self.result = None;
+                self.status.clear();
+            }
+        });
+    }
+
+    fn select_engine(&mut self, ui: &mut egui::Ui, label: &str) {
+        if ui.button(label).clicked() {
             if let Some(path) = rfd::FileDialog::new().add_filter("COLMAP", &["exe"]).pick_file() {
                 match reconstruct::remember_engine(&path) {
                     Ok(()) => {
@@ -610,53 +731,8 @@ impl Scanner {
                 }
             }
         }
-        if self.engine.is_none() {
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("Установить COLMAP CUDA · 395 МиБ").clicked() {
-                    let (send, cancel) = self.job();
-                    self.status = "Загрузка официального COLMAP…".into();
-                    reconstruct::install(send, ui.ctx().clone(), cancel);
-                }
-            });
-            ui.weak("Плотное построение использует сборку COLMAP с CUDA и видеокарту NVIDIA.");
-            return;
-        }
-        ui.horizontal_wrapped(|ui| {
-            egui::ComboBox::from_label("Качество")
-                .selected_text(self.quality.label())
-                .show_ui(ui, |ui| {
-                    for quality in [Quality::Fast, Quality::Balanced, Quality::Fine] {
-                        ui.selectable_value(&mut self.quality, quality, quality.label());
-                    }
-                });
-            egui::ComboBox::from_label("Поверхность")
-                .selected_text(self.mesher.label())
-                .show_ui(ui, |ui| {
-                    for mesher in [Mesher::Poisson, Mesher::Delaunay] {
-                        ui.selectable_value(&mut self.mesher, mesher, mesher.label());
-                    }
-                });
-        });
-        let local = !self.local_photos.is_empty() || !self.local_videos.is_empty();
-        let ready = if local {
-            self.local_photos.len() >= server::MIN_PHOTOS || !self.local_videos.is_empty()
-        } else {
-            self.session.as_ref().is_some_and(server::Session::ready)
-        };
-        let label = if self.auto_started {
-            "Построить заново"
-        } else {
-            "Построить модель"
-        };
-        let manual = ui
-            .add_enabled(ready, chrome::primary(label, theme))
-            .clicked();
-        if manual {
-            self.start_reconstruction(ui.ctx(), local);
-        }
     }
 }
-
 fn qr(ctx: &egui::Context, url: &str) -> anyhow::Result<egui::TextureHandle> {
     let qr = qrcode::QrCode::new(url.as_bytes())?;
     let width = qr.width();
