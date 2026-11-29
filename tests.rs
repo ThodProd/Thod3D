@@ -486,6 +486,52 @@ fn floor_target_and_axis_moves_keep_the_model_above_grid() -> Result<()> {
 }
 
 #[test]
+fn tilted_part_lays_on_its_largest_support_and_centers() -> Result<()> {
+    let mut p = Project::default();
+    run(&mut p, "create_box", json!({"w":20,"d":10,"h":8}))?;
+    for (axis, degrees) in [31, -22, 14].into_iter().enumerate() {
+        run(&mut p, "rotate_part", json!({"id":1,"axis":axis,"degrees":degrees}))?;
+    }
+    run(&mut p, "set_position", json!({"id":1,"x":54,"y":19,"z":12}))?;
+    run(&mut p, "lay_flat_center", json!({"id":1}))?;
+    let part = p.part(1)?;
+    let (lo, hi) = part.mesh.bounds();
+    for (axis, low) in lo.iter().enumerate().take(2) {
+        assert!(((low + hi[axis]) * 0.5 + part.pos[axis]).abs() < 0.001);
+    }
+    assert!((lo[2] + part.pos[2]).abs() < 0.001);
+    assert!((hi[2] - lo[2] - 8.).abs() < 0.001);
+    Ok(())
+}
+
+#[test]
+fn viewport_rotation_matches_preview_and_keeps_the_center() -> Result<()> {
+    let mut p = Project::default();
+    run(&mut p, "create_box", json!({"w":20,"d":10,"h":8}))?;
+    run(&mut p, "set_position", json!({"id":1,"x":54,"y":19,"z":12}))?;
+    let center = |part: &model::Part| {
+        let (lo, hi) = part.mesh.bounds();
+        (glam::Vec3::from(lo) + glam::Vec3::from(hi)) * 0.5 + glam::Vec3::from(part.pos)
+    };
+    let original = center(p.part(1)?);
+    run(&mut p, "set_part_rotation", json!({"id":1,"x":32,"y":-20,"z":14}))?;
+    for (actual, expected) in commands::part_angles(p.part(1)?).into_iter().zip([32., -20., 14.]) {
+        assert!((actual - expected).abs() < 0.001);
+    }
+    assert!(center(p.part(1)?).distance(original) < 0.001);
+    let preview = commands::rotation_preview(&p, 1, 2, 42.).unwrap();
+    run(&mut p, "rotate_part", json!({"id":1,"axis":2,"degrees":42,"centered":true}))?;
+    let committed = p.part(1)?;
+    let expected = preview.part(1)?;
+    assert!(center(committed).distance(original) < 0.001);
+    let (lo, hi) = committed.mesh.bounds();
+    let (expected_lo, expected_hi) = expected.mesh.bounds();
+    assert!(glam::Vec3::from(lo).distance(expected_lo.into()) < 0.001);
+    assert!(glam::Vec3::from(hi).distance(expected_hi.into()) < 0.001);
+    Ok(())
+}
+
+#[test]
 fn camera_crosses_horizon_and_reset_restores_default_view() -> Result<()> {
     let mut p = Project::default();
     run(&mut p, "create_box", json!({"w":20,"d":10,"h":8}))?;

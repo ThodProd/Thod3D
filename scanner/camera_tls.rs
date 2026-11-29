@@ -1,4 +1,4 @@
-use super::server::Tls;
+use super::transport::Tls;
 use anyhow::Result;
 use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose, IsCa,
@@ -17,6 +17,15 @@ pub(super) struct LocalCertificate {
 }
 
 impl LocalCertificate {
+    #[cfg(test)]
+    pub(super) fn loopback() -> Result<(Tls, Vec<u8>)> {
+        let folder = tempfile::tempdir()?;
+        let ip = Ipv4Addr::LOCALHOST;
+        let cert = Self::prepare_at(ip, &folder.path().join("loopback.json"))?;
+        let root = cert.root.clone();
+        Ok((cert.tls(ip), root))
+    }
+
     fn load(path: &std::path::Path) -> Option<Self> {
         let bytes = fs::read(path).ok()?;
         let certificate: Self = serde_json::from_slice(&bytes).ok()?;

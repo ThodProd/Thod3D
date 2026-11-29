@@ -6,7 +6,7 @@ use schemars::{gen::SchemaSettings, JsonSchema};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -352,8 +352,10 @@ args!(Axis {
 args!(Rotate {
     id: u32,
     axis: usize,
-    degrees: f32
+    degrees: f32,
+    centered: Option<bool>
 });
+args!(Rotation { id: u32, x: f32, y: f32, z: f32 });
 args!(Factor {
     id: u32,
     factor: f32
@@ -608,13 +610,40 @@ pub fn registry() -> Vec<Command> {
         cmd!("rotate_part","Повернуть деталь вокруг её центра на degrees: 0=X 1=Y 2=Z. Параметры и отверстия сохраняются",Edit,Rotate,p,a,{
             let k=axis(a.axis)?;
             ensure!(a.degrees.is_finite(),"Некорректный угол");
-            transform(p.edit(a.id)?,axis_rotation(k,a.degrees))?; p.face=None;
+            let part=p.edit(a.id)?;
+            let pivot=a.centered.unwrap_or(false).then(|| part_center(part));
+            transform(part,axis_rotation(k,a.degrees))?;
+            if let Some(pivot)=pivot { restore_center(part,pivot); }
+            p.face=None;
             Ok(format!("Поворот на {}°",a.degrees))
         }, |id|json!({"id":id,"axis":2,"degrees":90})),
+        cmd!("set_part_rotation","Задать углы поворота детали по X, Y и Z в градусах",Edit,Rotation,p,a,{
+            ensure!([a.x,a.y,a.z].iter().all(|x|x.is_finite()),"Некорректные углы");
+            let part=p.edit(a.id)?;
+            let [x,y,z]=[a.x,a.y,a.z].map(f32::to_radians);
+            let target=glam::Quat::from_euler(glam::EulerRot::XYZ,x,y,z);
+            let delta=target * part_orientation(part).inverse();
+            let rotation=glam::Mat3::from_quat(delta).transpose().to_cols_array_2d();
+            let pivot=part_center(part);
+            transform(part,rotation)?;
+            restore_center(part,pivot);
+            p.face=None;
+            Ok("Углы поворота изменены".into())
+        }),
         cmd!("drop_to_bed","Уложить деталь на Z=0",Edit,Id,p,a,{
             let part=p.edit(a.id)?;
             part.pos[2] = -part.mesh.bounds().0[2];
             Ok("Деталь уложена на стол".into())
+        }, |id|json!({"id":id})),
+        cmd!("lay_flat_center","Уложить деталь опорной плоскостью на Z=0 и центрировать по X и Y",Edit,Id,p,a,{
+            let part=p.edit(a.id)?;
+            if let Some(rotation) = bed_rotation(&part.mesh) {
+                transform(part,rotation)?;
+            }
+            let (lo,hi)=part.mesh.bounds();
+            part.pos=[-(lo[0]+hi[0])*0.5,-(lo[1]+hi[1])*0.5,-lo[2]];
+            p.face=None;
+            Ok("Деталь выровнена и центрирована на столе".into())
         }, |id|json!({"id":id})),
         cmd!("place_at_target","Поставить деталь нижней стороной на отмеченную точку стола, совместив с ней центр основания",Edit,Id,p,a,{
             let target=p.bed_target.context("Сначала отметьте точку на сетке")?;
@@ -1061,8 +1090,92 @@ fn add_cut(
     part.mesh = result.into();
     Ok(())
 }
-/// Применить поворот/отражение/масштаб `m` (в мировых осях) вокруг центра детали,
-/// сохранив параметры и отверстия. Центр по X/Y и нижняя точка по Z остаются на месте.
+fn part_orientation(part: &Part) -> glam::Quat {
+    use glam::{Mat3, Quat, Vec3};
+    let axes = Mat3::from_cols_array_2d(&part.xf).transpose();
+    let x = axes.x_axis.normalize_or(Vec3::X);
+    let y = (axes.y_axis - x * axes.y_axis.dot(x)).normalize_or_zero();
+    if y == Vec3::ZERO {
+        return Quat::IDENTITY;
+    }
+    Quat::from_mat3(&Mat3::from_cols(x, y, x.cross(y))).normalize()
+}
+
+pub fn part_angles(part: &Part) -> V3 {
+    let (x, y, z) = part_orientation(part).to_euler(glam::EulerRot::XYZ);
+    [x, y, z].map(f32::to_degrees)
+}
+
+fn part_center(part: &Part) -> V3 {
+    let (lo, hi) = part.mesh.bounds();
+    std::array::from_fn(|i| (lo[i] + hi[i]) * 0.5 + part.pos[i])
+}
+
+fn restore_center(part: &mut Part, pivot: V3) {
+    let center = part_center(part);
+    for i in 0..3 {
+        part.pos[i] += pivot[i] - center[i];
+    }
+}
+
+pub fn rotation_preview(project: &Project, id: u32, axis: usize, degrees: f32) -> Option<Project> {
+    let mut display = project.clone();
+    let part = display.edit(id).ok()?;
+    let pivot = part_center(part);
+    std::sync::Arc::make_mut(&mut part.mesh).transform(&axis_rotation(axis, degrees));
+    restore_center(part, pivot);
+    display.face = None;
+    Some(display)
+}
+
+fn bed_rotation(mesh: &Mesh) -> Option<M3> {
+    use glam::{Mat3, Quat, Vec3};
+
+    let (lo, hi) = mesh.bounds();
+    let center = (Vec3::from(lo) + Vec3::from(hi)) * 0.5;
+    let tolerance = (Vec3::from(hi).distance(Vec3::from(lo)) * 0.00005).max(0.001);
+    let mut planes = HashMap::<[i32; 4], (Vec3, f32, f64)>::new();
+    for triangle in &mesh.tris {
+        let [a, b, c] = triangle.map(Vec3::from);
+        let cross = (b - a).cross(c - a);
+        let area = cross.length();
+        if !area.is_finite() || area <= 1e-8 {
+            continue;
+        }
+        let mut normal = cross / area;
+        if normal[normal.abs().max_position()] < 0. {
+            normal = -normal;
+        }
+        let offset = normal.dot(a - center);
+        let [x, y, z] = (normal * 2000.).round().as_ivec3().to_array();
+        let key = [x, y, z, (offset / tolerance).round() as i32];
+        planes.entry(key).or_insert((normal, offset, 0.)).2 += f64::from(area);
+    }
+    let mut candidates: Vec<_> = planes.into_iter().collect();
+    candidates.sort_unstable_by(|(ka, a), (kb, b)| {
+        b.2.total_cmp(&a.2)
+            .then_with(|| b.0.z.abs().total_cmp(&a.0.z.abs()))
+            .then_with(|| ka.cmp(kb))
+    });
+    for (_, (normal, offset, _)) in candidates.into_iter().take(24) {
+        let mut below = false;
+        let mut above = false;
+        for vertex in mesh.tris.iter().flatten() {
+            let distance = normal.dot(Vec3::from(*vertex) - center) - offset;
+            below |= distance < -tolerance;
+            above |= distance > tolerance;
+            if above && below { break; }
+        }
+        if below && above { continue; }
+        let outward = if above || (!below && normal.z > 0.) { -normal } else { normal };
+        let rotation = Mat3::from_quat(Quat::from_rotation_arc(outward, Vec3::NEG_Z)).transpose();
+        return Some(rotation.to_cols_array_2d());
+    }
+    None
+}
+
+/// Применить поворот/отражение/масштаб `m` в мировых осях вокруг центра детали.
+/// Параметры, отверстия, центр по X/Y и нижняя точка по Z остаются на месте.
 fn transform(part: &mut Part, m: M3) -> Result<()> {
     let anchor = |p: &Part| {
         let (lo, hi) = p.mesh.bounds();

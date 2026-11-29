@@ -364,11 +364,53 @@ pub fn draw(
     );
 }
 
-const AXIS_COLORS: [Color32; 3] = [
+pub(crate) const AXIS_COLORS: [Color32; 3] = [
     Color32::from_rgb(197, 68, 69),
     Color32::from_rgb(37, 138, 90),
     Color32::from_rgb(70, 120, 215),
 ];
+
+const RING_SEGMENTS: usize = 72;
+
+pub(crate) fn rotation_rings(camera: &Camera, rect: Rect, part: &Part) -> [Vec<Pos2>; 3] {
+    let (lo, hi) = part.mesh.bounds();
+    let center = add(scale(add(lo, hi), 0.5), part.pos);
+    let size = glam::Vec3::from(sub(hi, lo)).length();
+    let minimum = glam::Vec3::from(camera.drag(rect, Vec2::new(55., 0.))).length();
+    let radius = (size * 0.59).max(minimum);
+    std::array::from_fn(|axis| {
+        (0..=RING_SEGMENTS)
+            .map(|i| {
+                let angle = i as f32 * std::f32::consts::TAU / RING_SEGMENTS as f32;
+                let (sin, cos) = angle.sin_cos();
+                let mut p = center;
+                p[(axis + 1) % 3] += radius * cos;
+                p[(axis + 2) % 3] += radius * sin;
+                camera.project(rect, p).0
+            })
+            .collect()
+    })
+}
+
+pub(crate) fn rotation_hit(rings: &[Vec<Pos2>; 3], point: Pos2) -> Option<(usize, Vec2, f32)> {
+    let mut best = None;
+    let mut nearest = 7_f32;
+    for (axis, ring) in rings.iter().enumerate() {
+        for segment in ring.windows(2) {
+            let edge = segment[1] - segment[0];
+            let length = edge.length();
+            if length < 0.5 { continue; }
+            let direction = edge / length;
+            let closest = segment[0] + direction * ((point - segment[0]).dot(direction).clamp(0., length));
+            let distance = closest.distance(point);
+            if distance <= nearest {
+                nearest = distance;
+                best = Some((axis, direction, (360. / RING_SEGMENTS as f32 / length).min(5.)));
+            }
+        }
+    }
+    best
+}
 
 /// Число в мм без хвостовых нулей: 12, 0.5, 0.005.
 fn fmt_mm(v: f32) -> String {

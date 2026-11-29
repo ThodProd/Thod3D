@@ -13,13 +13,17 @@ use std::{
 
 mod camera_tls;
 mod export;
+mod live;
 mod progress;
 mod reconstruct;
 mod server;
+mod transport;
 
 #[derive(Default)]
 pub struct Scanner {
     pub open: bool,
+    photo_mode: bool,
+    live: live::Panel,
     ip: Option<Ipv4Addr>,
     session: Option<server::Session>,
     qr: Option<egui::TextureHandle>,
@@ -58,7 +62,13 @@ impl Drop for Scanner {
 impl Scanner {
     pub fn toggle(&mut self, ctx: &egui::Context) {
         self.open = !self.open;
-        if self.open && self.session.is_none() && !self.secure {
+        if self.open && self.photo_mode {
+            self.prepare_photo_session(ctx);
+        }
+    }
+
+    fn prepare_photo_session(&mut self, ctx: &egui::Context) {
+        if self.session.is_none() && !self.secure {
             self.ip = self.ip.or_else(|| server::addresses().first().copied());
             if let Err(error) = self.start_session(ctx) {
                 self.status = format!("{error:#}");
@@ -93,7 +103,7 @@ impl Scanner {
                     .key
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("Выберите ключ TLS в PEM"))?;
-                server::Tls {
+                transport::Tls {
                     domain: self.host.trim().to_owned(),
                     cert: fs::read(cert)?,
                     key: fs::read(key)?,
@@ -262,7 +272,7 @@ impl Scanner {
         renderer: Option<&Renderer>,
     ) -> Option<PathBuf> {
         self.poll(ctx);
-        if self.open && self.engine.as_ref().is_none_or(|path| !path.is_file()) {
+        if self.open && self.photo_mode && self.engine.as_ref().is_none_or(|path| !path.is_file()) {
             self.engine = reconstruct::engine();
         }
         let processing = self.job.is_some() || self.preview_pending.is_some();
@@ -283,6 +293,18 @@ impl Scanner {
             .resizable(true)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    let previous_mode = self.photo_mode;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.selectable_value(&mut self.photo_mode, false, "Живое сканирование");
+                        ui.selectable_value(&mut self.photo_mode, true, "По фото (COLMAP)");
+                    });
+                    if !self.photo_mode {
+                        self.live.show(ui, theme, renderer);
+                        return;
+                    }
+                    if !previous_mode {
+                        self.prepare_photo_session(ctx);
+                    }
                     if self.job.is_some() || self.preview_pending.is_some() {
                         self.processing(ui);
                     } else if self.preview.is_some() {

@@ -193,6 +193,14 @@ struct AxisDrag {
     pixels_per_mm: egui::Vec2,
 }
 
+struct RotationDrag {
+    id: u32,
+    axis: usize,
+    tangent: egui::Vec2,
+    degrees_per_pixel: f32,
+    degrees: f32,
+}
+
 enum SurfaceSet {
     Visible,
     Connected,
@@ -240,6 +248,8 @@ struct App {
     tool_windows: Vec<Tool>,
     moving: Option<(u32, V3)>,
     axis_drag: Option<AxisDrag>,
+    rotation_drag: Option<RotationDrag>,
+    rotation_input: Option<PositionInput>,
     position_input: Option<PositionInput>,
     hole_mode: bool,
     profile_mode: bool,
@@ -320,6 +330,8 @@ impl App {
             tool_windows: Vec::new(),
             moving: None,
             axis_drag: None,
+            rotation_drag: None,
+            rotation_input: None,
             position_input: None,
             hole_mode: false,
             profile_mode: false,
@@ -507,6 +519,7 @@ impl App {
         self.measure_start = None;
         self.moving = None;
         self.axis_drag = None;
+        self.rotation_drag = None;
         if !self.recovery {
             let _ = std::fs::remove_file(Self::recovery_path());
         }
@@ -1430,6 +1443,19 @@ impl App {
                     self.measure_mode = false;
                     self.hole_mode = false;
                 }
+                let transform_id = self.first().filter(|&id| {
+                    self.project.part(id).is_ok_and(|part| !part.locked && self.project.is_visible(part))
+                });
+                ui.add_enabled_ui(transform_id.is_some(), |ui| {
+                    if button(ui, Icon::Align, "Уложить и центрировать", false)
+                        .on_hover_text("Уложить опорной плоскостью на стол и центрировать по X и Y")
+                        .clicked()
+                    {
+                        if let Some(id) = transform_id {
+                            self.run(command("lay_flat_center", json!({"id":id})));
+                        }
+                    }
+                });
                 if button(ui, Icon::Face, "Выбор грани", self.face_mode).clicked() {
                     self.face_mode = !self.face_mode;
                     self.measure_mode = false;
@@ -1853,10 +1879,21 @@ impl App {
             &mut self.position_input,
             id,
             pos,
-            units,
+            (units.mm(), units.label()),
             -1e8..=1e8,
         ) {
             self.run(command("set_position", json!({"id":id,"x":x,"y":y,"z":z})));
+        }
+    }
+
+    fn rotation_fields(&mut self, ui: &mut egui::Ui, id: u32) {
+        let Ok(part) = self.project.part(id) else { return };
+        let angles = commands::part_angles(part);
+        if let Some([x, y, z]) = vector_fields(
+            ui, "Поворот", ["X", "Y", "Z"], &mut self.rotation_input, id,
+            angles, (1., "°"), -360. ..=360.,
+        ) {
+            self.run(command("set_part_rotation", json!({"id":id,"x":x,"y":y,"z":z})));
         }
     }
 
@@ -1869,7 +1906,7 @@ impl App {
             &mut self.size_input,
             id,
             size,
-            units,
+            (units.mm(), units.label()),
             0.0001..=1e6,
         );
         ui.checkbox(&mut self.size_lock, "Сохранять пропорции");
@@ -2820,6 +2857,7 @@ impl App {
             .color(palette.muted),
         );
         ui.add_enabled_ui(enabled && !locked, |ui| self.position_fields(ui, id, pos));
+        ui.add_enabled_ui(enabled && !locked, |ui| self.rotation_fields(ui, id));
         ui.add_enabled_ui(enabled && !locked, |ui| self.size_fields(ui, id, [w, d, h]));
         if let Some(face) = self.project.face.filter(|face| face.id == id) {
             let [a, b, c] = scene::add(face.point, pos);
@@ -3240,6 +3278,37 @@ impl App {
         let movement = ui.input(|i| i.pointer.delta());
         let modifiers = ui.input(|i| i.modifiers);
         let hand = ui.input(|i| i.key_down(egui::Key::Space));
+        let rings = if enabled && preview.is_none() && !hand && !self.move_mode
+            && !self.hole_mode && !self.face_mode && !self.measure_mode && self.knife.is_none()
+            && self.axis_drag.is_none() && self.moving.is_none()
+        {
+            self.first()
+                .and_then(|id| scene.part(id).ok())
+                .filter(|part| self.project.is_visible(part) && !part.locked)
+                .map(|part| (part.id, scene::rotation_rings(&self.camera, rect, part)))
+        } else { None };
+        let rotation_hit = rings.as_ref().and_then(|(id, rings)| {
+            response.hover_pos().or_else(|| ui.input(|i| i.pointer.interact_pos())
+                .filter(|point| response.contains_pointer() && rect.contains(*point)))
+                .and_then(|point| scene::rotation_hit(rings, point))
+                .map(|(axis, tangent, scale)| (*id, axis, tangent, scale))
+        });
+        if self.rotation_drag.is_none() && ui.input(|i| i.pointer.primary_pressed()) {
+            if let Some((id, axis, tangent, degrees_per_pixel)) = rotation_hit {
+                self.rotation_drag = Some(RotationDrag { id, axis, tangent, degrees_per_pixel, degrees: 0. });
+            }
+        }
+        let mut final_rotation = None;
+        if let Some(drag) = &mut self.rotation_drag {
+            if ui.input(|i| i.pointer.primary_down()) {
+                if !ui.input(|i| i.pointer.primary_pressed()) {
+                    drag.degrees = (drag.degrees + movement.dot(drag.tangent) * drag.degrees_per_pixel) % 360.;
+                }
+            } else {
+                final_rotation = self.rotation_drag.take();
+            }
+        }
+        let rotating = self.rotation_drag.is_some() || final_rotation.is_some();
         let cut_interacting =
             if enabled && !hand && self.hole_mode && preview.is_none() && !self.measure_mode {
                 if let Some((face, part)) = self.project.face.and_then(|face| {
@@ -3272,7 +3341,7 @@ impl App {
                 egui::CursorIcon::Grab
             });
         }
-        if !cut_interacting
+        if !rotating && !cut_interacting
             && !self.cut.dragging()
             && (response.dragged_by(egui::PointerButton::Secondary)
                 || response.dragged_by(egui::PointerButton::Middle)
@@ -3282,6 +3351,7 @@ impl App {
         {
             self.camera.pan(rect, movement);
         } else if response.dragged_by(egui::PointerButton::Primary)
+            && !rotating
             && self.axis_drag.is_none()
             && !cut_interacting
             && !self.cut.dragging()
@@ -3351,7 +3421,7 @@ impl App {
             None
         };
         let mut hovered_handle = None;
-        if let Some((id, handles)) = &handles {
+        if let Some((id, handles)) = handles.as_ref().filter(|_| !rotating && rotation_hit.is_none()) {
             for handle in handles {
                 let h = ui.interact(
                     egui::Rect::from_center_size(handle.end, egui::vec2(24., 24.)),
@@ -3405,6 +3475,9 @@ impl App {
                 }
             });
         }
+        let rotation_preview = self.rotation_drag.as_ref().filter(|drag| drag.degrees.abs() > 0.001)
+            .and_then(|drag| commands::rotation_preview(scene, drag.id, drag.axis, drag.degrees));
+        let display = rotation_preview.as_ref().unwrap_or(display);
         let active_face = display.face.or_else(|| {
             (std::ptr::eq(display, scene) && (self.hole_mode || self.face_mode))
                 .then_some(hit)
@@ -3458,6 +3531,24 @@ impl App {
             self.renderer.as_ref(),
             highlighted.map(|(id, _)| (id, triangles.as_slice())),
         );
+        if let Some((_, rings)) = rings {
+            let active = self.rotation_drag.as_ref().map(|drag| drag.axis)
+                .or(rotation_hit.map(|(_, axis, _, _)| axis));
+            for (axis, ring) in rings.into_iter().enumerate() {
+                let color = scene::AXIS_COLORS[axis];
+                painter.add(egui::Shape::line(ring, egui::Stroke::new(
+                    if active == Some(axis) { 3.5_f32 } else { 2.0_f32 }, color
+                )));
+            }
+            if let Some(axis) = active {
+                ui.ctx().set_cursor_icon(if rotating {
+                    egui::CursorIcon::Grabbing
+                } else {
+                    egui::CursorIcon::Grab
+                });
+                response.clone().on_hover_text(format!("Поворот вокруг {}", ["X", "Y", "Z"][axis]));
+            }
+        }
         if preview.is_none() {
             if let Some(tool) = self
                 .tool_windows
@@ -3664,12 +3755,16 @@ impl App {
                     ));
                 }
             }
+            if let Some(drag) = final_rotation.filter(|drag| drag.degrees.abs() > 0.001) {
+                self.run(command("rotate_part", json!({"id":drag.id,"axis":drag.axis,"degrees":drag.degrees,"centered":true})));
+            }
             if let Some(face) = separate {
                 self.begin_separation(face);
             }
             if response.clicked()
                 && !hand
                 && hovered_handle.is_none()
+                && rotation_hit.is_none() && !rotating
                 && !cut_interacting
                 && self.knife.is_none()
             {
@@ -4454,6 +4549,7 @@ impl eframe::App for App {
             self.decision = None;
             self.model_removal = None;
             self.axis_drag = None;
+            self.rotation_drag = None;
             self.moving = None;
             self.hole_mode = false;
             self.cut.placement = None;
@@ -4495,7 +4591,10 @@ impl eframe::App for App {
                     self.face_mode = false;
                     self.measure_mode = false;
                 } else if pressed(egui::Key::R) {
-                    self.open_tool("rotate_part", "Поворот", true);
+                    self.properties = true;
+                    self.move_mode = false;
+                    self.face_mode = false;
+                    self.measure_mode = false;
                 } else if pressed(egui::Key::S) {
                     self.open_tool("scale_part", "Масштаб", true);
                 }
@@ -4717,7 +4816,7 @@ fn vector_fields(
     state: &mut Option<PositionInput>,
     id: u32,
     reference: V3,
-    units: commands::Units,
+    (scale, unit_label): (f32, &str),
     range: std::ops::RangeInclusive<f32>,
 ) -> Option<V3> {
     let field = state.get_or_insert(PositionInput {
@@ -4733,7 +4832,6 @@ fn vector_fields(
         };
     }
     ui.label(label);
-    let scale = units.mm();
     let mut commit = false;
     ui.push_id(label, |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -4753,7 +4851,7 @@ fn vector_fields(
                                 .speed(0.2 / scale)
                                 .custom_parser(|input| input.trim().replace(',', ".").parse().ok()),
                         )
-                        .on_hover_text(format!("{} · тяните или нажмите для ввода", units.label()));
+                        .on_hover_text(format!("{unit_label} · тяните или нажмите для ввода"));
                     if response.changed() {
                         *value = scaled * scale;
                         commit |= !response.dragged();
@@ -4761,7 +4859,7 @@ fn vector_fields(
                     commit |= response.drag_stopped();
                 });
             }
-            ui.weak(units.label());
+            ui.weak(unit_label);
         });
     });
     (commit && field.values != reference).then_some(field.values)

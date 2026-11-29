@@ -1,19 +1,23 @@
+use super::transport::{self, Tls, Transport};
 use anyhow::{bail, ensure, Context, Result};
+use axum::{
+    body::{to_bytes, Bytes},
+    extract::{Request, State as AxumState},
+    http::{header, HeaderMap, HeaderValue, Method},
+    response::Response,
+    Router,
+};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs,
-    io::{Read, Seek, SeekFrom, Write},
-    net::{Ipv4Addr, SocketAddrV4},
+    io::{Seek, SeekFrom, Write},
+    net::Ipv4Addr,
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
-    time::Duration,
+    sync::{Arc, Mutex},
 };
-use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
+use tokio::sync::Semaphore;
 
 const MAX_FRAME: usize = 16 * 1024 * 1024;
 const MAX_FRAMES: usize = 600;
@@ -63,12 +67,6 @@ impl State {
     }
 }
 
-pub(super) struct Tls {
-    pub domain: String,
-    pub cert: Vec<u8>,
-    pub key: Vec<u8>,
-}
-
 pub(super) struct Session {
     address: String,
     secure_address: Option<String>,
@@ -76,23 +74,49 @@ pub(super) struct Session {
     state: Arc<Mutex<State>>,
     prefix: String,
     ip: Ipv4Addr,
-    stop: Arc<AtomicBool>,
+    transport: Transport,
+    permits: Arc<Semaphore>,
 }
 
-impl Drop for Session {
+struct HttpState {
+    prefix: String,
+    photos: PathBuf,
+    videos: PathBuf,
+    shared: Arc<Mutex<State>>,
+    permits: Arc<Semaphore>,
+    ctx: eframe::egui::Context,
+}
+
+struct PendingPhoto(Arc<HttpState>);
+
+impl PendingPhoto {
+    fn begin(state: &Arc<HttpState>) -> Result<Self> {
+        let mut photo_state = state.shared.lock().unwrap();
+        ensure!(!photo_state.finished, "Съёмка завершена");
+        photo_state.pending += 1;
+        drop(photo_state);
+        state.ctx.request_repaint();
+        Ok(Self(state.clone()))
+    }
+}
+
+impl Drop for PendingPhoto {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.0.shared.lock().unwrap().pending -= 1;
+        self.0.ctx.request_repaint();
     }
 }
 
 pub(super) fn addresses() -> Vec<Ipv4Addr> {
-    let preferred = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok().and_then(|socket| {
-        socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
-        match socket.local_addr().ok()?.ip() {
-            std::net::IpAddr::V4(ip) => Some(ip),
-            _ => None,
-        }
-    });
+    let preferred = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+        .ok()
+        .and_then(|socket| {
+            socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
+            match socket.local_addr().ok()?.ip() {
+                std::net::IpAddr::V4(ip) => Some(ip),
+                _ => None,
+            }
+        });
     let mut values = if_addrs::get_if_addrs()
         .unwrap_or_default()
         .into_iter()
@@ -105,7 +129,14 @@ pub(super) fn addresses() -> Vec<Ipv4Addr> {
             _ => None,
         })
         .collect::<Vec<_>>();
-    values.sort_by_key(|ip| (Some(*ip) != preferred, ip.is_link_local(), ip.octets()[0] != 192, *ip));
+    values.sort_by_key(|ip| {
+        (
+            Some(*ip) != preferred,
+            ip.is_link_local(),
+            ip.octets()[0] != 192,
+            *ip,
+        )
+    });
     values.dedup();
     values
 }
@@ -135,33 +166,30 @@ impl Session {
     pub fn reconstruction_inputs(&self) -> (PathBuf, Vec<PathBuf>, Vec<PathBuf>, u64) {
         let state = self.state.lock().unwrap();
         let folder = self.folder.join("photos");
-        let photos = state.photos.values().map(|photo| photo_path(&folder, &photo.id, photo.mime)).collect();
-        let videos = state.videos.iter().filter(|(_, clip)| clip.complete)
-            .map(|(id, _)| self.folder.join("videos").join(format!("{id}.video"))).collect();
+        let photos = state
+            .photos
+            .values()
+            .map(|photo| photo_path(&folder, &photo.id, photo.mime))
+            .collect();
+        let videos = state
+            .videos
+            .iter()
+            .filter(|(_, clip)| clip.complete)
+            .map(|(id, _)| self.folder.join("videos").join(format!("{id}.video")))
+            .collect();
         (self.folder.clone(), photos, videos, state.revision)
     }
 
     pub fn start(ip: Ipv4Addr, tls: Option<Tls>, ctx: eframe::egui::Context) -> Result<Self> {
-        let mut random = [0u8; 20];
-        getrandom::fill(&mut random)
-            .map_err(|err| anyhow::anyhow!("Не удалось создать токен сессии: {err}"))?;
-        let token = random
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
+        let token = transport::token()?;
         let folder = crate::project_file::data_dir()
             .join("scan")
             .join(&token[..20]);
         fs::create_dir_all(folder.join("photos"))?;
         fs::create_dir_all(folder.join("videos"))?;
-        let server = Server::http(SocketAddrV4::new(ip, 0))
-            .map_err(|e| anyhow::anyhow!("Не удалось запустить локальный сервер: {e}"))?;
+        let listener = transport::listener(ip)?;
         let prefix = format!("/s/{token}/");
-        let port = server
-            .server_addr()
-            .to_ip()
-            .context("Нет IPv4-адреса сессии")?
-            .port();
+        let port = listener.local_addr()?.port();
         let mut session = Self {
             address: format!("http://{ip}:{port}{prefix}"),
             secure_address: None,
@@ -169,123 +197,198 @@ impl Session {
             state: Arc::new(Mutex::new(State::default())),
             prefix,
             ip,
-            stop: Arc::new(AtomicBool::new(false)),
+            transport: Transport::new()?,
+            permits: Arc::new(Semaphore::new(4)),
         };
-        session.serve(server, ctx.clone());
-        if let Some(tls) = tls { session.enable_tls(tls, ctx)?; }
+        session
+            .transport
+            .listen(listener, None, session.router(ctx.clone()))?;
+        if let Some(tls) = tls {
+            session.enable_tls(tls, ctx)?;
+        }
         Ok(session)
     }
 
     pub fn enable_tls(&mut self, tls: Tls, ctx: eframe::egui::Context) -> Result<()> {
-        if self.secure_address.is_some() { return Ok(()); }
-        ensure!(!tls.domain.is_empty() && tls.domain.bytes().all(|c| c.is_ascii_alphanumeric() || b".-".contains(&c)),
-            "Введите имя хоста, указанное в доверенном сертификате");
-        let config = tiny_http::SslConfig { certificate: tls.cert, private_key: tls.key };
-        let server = Server::https(SocketAddrV4::new(self.ip, 0), config)
-            .map_err(|e| anyhow::anyhow!("Не удалось запустить HTTPS: {e}"))?;
-        let port = server.server_addr().to_ip().context("Нет IPv4-адреса HTTPS")?.port();
+        if self.secure_address.is_some() {
+            return Ok(());
+        }
+        ensure!(
+            !tls.domain.is_empty()
+                && tls
+                    .domain
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b".-".contains(&c)),
+            "Введите имя хоста, указанное в доверенном сертификате"
+        );
+        let listener = transport::listener(self.ip)?;
+        let port = listener.local_addr()?.port();
         let address = format!("https://{}:{port}{}", tls.domain, self.prefix);
+        self.transport
+            .listen(listener, Some(tls), self.router(ctx))?;
         self.state.lock().unwrap().secure_url = Some(address.clone());
         self.secure_address = Some(address);
-        self.serve(server, ctx);
         Ok(())
     }
 
-    fn serve(&self, server: Server, ctx: eframe::egui::Context) {
-        let prefix = self.prefix.clone();
-        let photos = self.folder.join("photos");
-        let videos = self.folder.join("videos");
-        let shared = self.state.clone();
-        let exit = self.stop.clone();
-        std::thread::spawn(move || {
-            while !exit.load(Ordering::Acquire) {
-                let request = match server.recv_timeout(Duration::from_millis(200)) {
-                    Ok(Some(request)) => request,
-                    Ok(None) => continue,
-                    Err(_) => break,
-                };
-                respond(request, &prefix, &photos, &videos, &shared);
-                ctx.request_repaint();
-            }
-        });
+    fn router(&self, ctx: eframe::egui::Context) -> Router {
+        Router::new()
+            .fallback(route_photo)
+            .with_state(Arc::new(HttpState {
+                prefix: self.prefix.clone(),
+                photos: self.folder.join("photos"),
+                videos: self.folder.join("videos"),
+                shared: self.state.clone(),
+                permits: self.permits.clone(),
+                ctx,
+            }))
     }
 }
 
-fn respond(mut request: Request, prefix: &str, folder: &Path, videos: &Path, shared: &Mutex<State>) {
-    let path = request.url().split('?').next().unwrap_or_default();
-    let Some(route) = path.strip_prefix(prefix).map(str::to_owned) else {
-        let _ = request.respond(Response::from_string("Сессия недоступна").with_status_code(404));
-        return;
+async fn route_photo(AxumState(state): AxumState<Arc<HttpState>>, request: Request) -> Response {
+    let Some(route) = request
+        .uri()
+        .path()
+        .strip_prefix(&state.prefix)
+        .map(str::to_owned)
+    else {
+        return message(404, "Сессия недоступна");
     };
-    let response = match (request.method(), route.as_str()) {
-        (&Method::Get, "") => payload(
+    let Ok(permit) = state.permits.clone().try_acquire_owned() else {
+        return message(503, "Сервер занят, повторите запрос");
+    };
+    let (parts, body) = request.into_parts();
+    let mut pending = None;
+    let upload = (parts.method == Method::POST)
+        .then(|| route.split_once('/'))
+        .flatten();
+    let data = if let Some((kind @ ("frame" | "video"), id)) = upload {
+        if !valid_id(id) {
+            return message(422, "Недопустимый идентификатор загрузки");
+        }
+        let limit = if kind == "video" {
+            MAX_CHUNK
+        } else {
+            MAX_FRAME
+        };
+        let Some(length) = parts
+            .headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<usize>().ok())
+        else {
+            return message(422, "Неизвестный размер загрузки");
+        };
+        if !(1..=limit).contains(&length) {
+            return message(422, "Недопустимый размер загрузки");
+        }
+        if kind == "frame" {
+            match PendingPhoto::begin(&state) {
+                Ok(photo) => pending = Some(photo),
+                Err(error) => return message(422, &error.to_string()),
+            }
+        }
+        match tokio::time::timeout(transport::REQUEST_TIMEOUT, to_bytes(body, length)).await {
+            Ok(Ok(bytes)) if bytes.len() == length => bytes,
+            _ => return message(422, "Загрузка передана не полностью"),
+        }
+    } else {
+        Bytes::new()
+    };
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let response = respond(&parts.method, &route, &parts.headers, &data, &state);
+        drop(pending);
+        state.ctx.request_repaint();
+        response
+    })
+    .await
+    .unwrap_or_else(|_| message(500, "Не удалось обработать запрос"))
+}
+
+fn respond(
+    method: &Method,
+    route: &str,
+    headers: &HeaderMap,
+    data: &[u8],
+    state: &HttpState,
+) -> Response {
+    let HttpState {
+        photos: folder,
+        videos,
+        shared,
+        ..
+    } = state;
+    match (method, route) {
+        (&Method::GET, "") => payload(
             200,
             "text/html; charset=utf-8",
             include_bytes!("mobile.html").to_vec(),
         ),
-        (&Method::Get, "app.js") => payload(
+        (&Method::GET, "app.js") => payload(
             200,
             "text/javascript; charset=utf-8",
             include_bytes!("mobile.js").to_vec(),
         ),
-        (&Method::Get, "style.css") => payload(
+        (&Method::GET, "style.css") => payload(
             200,
             "text/css; charset=utf-8",
             include_bytes!("mobile.css").to_vec(),
         ),
-        (&Method::Get, "status") => {
+        (&Method::GET, "status") => {
             let mut state = shared.lock().unwrap();
-            if let Some(header) = request
-                .headers()
-                .iter()
-                .find(|h| h.field.equiv("User-Agent"))
+            if let Some(user_agent) = headers
+                .get(header::USER_AGENT)
+                .and_then(|header| header.to_str().ok())
             {
-                state.device = header.value.as_str().chars().take(180).collect();
+                state.device = user_agent.chars().take(180).collect();
             }
             json(200, &*state)
         }
-        (&Method::Post, "finish") => {
+        (&Method::POST, "finish") => {
             let mut state = shared.lock().unwrap();
             if !state.ready() {
-                message(422, &format!("Добавьте видео или хотя бы {MIN_PHOTOS} разных фотографий"))
+                message(
+                    422,
+                    &format!("Добавьте видео или хотя бы {MIN_PHOTOS} разных фотографий"),
+                )
             } else {
                 state.finish();
                 json(200, &*state)
             }
         }
-        (&Method::Post, "resume") => {
+        (&Method::POST, "resume") => {
             let mut state = shared.lock().unwrap();
             state.finished = false;
             json(200, &*state)
         }
-        (&Method::Post, route) if route.starts_with("frame/") => {
+        (&Method::POST, route) if route.starts_with("frame/") => {
             let id = &route[6..];
-            match receive_photo(&mut request, folder, shared, id) {
+            match receive_photo(headers, data, folder, shared, id) {
                 Ok(photo) => json(200, &photo),
                 Err(error) => message(422, &format!("{error:#}")),
             }
         }
-        (&Method::Post, route) if route.starts_with("video/") && valid_id(&route[6..]) => {
-            match receive_video(&mut request, videos, shared, &route[6..]) {
+        (&Method::POST, route) if route.starts_with("video/") && valid_id(&route[6..]) => {
+            match receive_video(headers, data, videos, shared, &route[6..]) {
                 Ok(video) => json(200, &video),
                 Err(error) => message(422, &format!("{error:#}")),
             }
         }
-        (&Method::Delete, route) if route.starts_with("video/") && valid_id(&route[6..]) => {
+        (&Method::DELETE, route) if route.starts_with("video/") && valid_id(&route[6..]) => {
             let id = &route[6..];
             let mut state = shared.lock().unwrap();
             if state.videos.get(id).is_some_and(|video| !video.complete) {
                 if let Err(error) = fs::remove_file(videos.join(format!("{id}.part"))) {
                     if error.kind() != std::io::ErrorKind::NotFound {
-                        let _ = request.respond(message(500, "Не удалось удалить незавершённое видео"));
-                        return;
+                        return message(500, "Не удалось удалить незавершённое видео");
                     }
                 }
                 state.videos.remove(id);
             }
             json(200, &*state)
         }
-        (&Method::Delete, route) if route.starts_with("frame/") && valid_id(&route[6..]) => {
+        (&Method::DELETE, route) if route.starts_with("frame/") && valid_id(&route[6..]) => {
             let id = &route[6..];
             let mut state = shared.lock().unwrap();
             if state.finished {
@@ -303,7 +406,7 @@ fn respond(mut request: Request, prefix: &str, folder: &Path, videos: &Path, sha
                 json(200, &*state)
             }
         }
-        (&Method::Get, route) if route.starts_with("frame/") && valid_id(&route[6..]) => {
+        (&Method::GET, route) if route.starts_with("frame/") && valid_id(&route[6..]) => {
             let state = shared.lock().unwrap();
             state
                 .photos
@@ -315,7 +418,7 @@ fn respond(mut request: Request, prefix: &str, folder: &Path, videos: &Path, sha
                 })
                 .unwrap_or_else(|| message(404, "Кадр не найден"))
         }
-        (&Method::Get, route) if route.starts_with("thumb/") && valid_id(&route[6..]) => {
+        (&Method::GET, route) if route.starts_with("thumb/") && valid_id(&route[6..]) => {
             let photo = shared.lock().unwrap().photos.get(&route[6..]).cloned();
             photo
                 .and_then(|photo| thumbnail(folder, &photo).ok())
@@ -325,8 +428,7 @@ fn respond(mut request: Request, prefix: &str, folder: &Path, videos: &Path, sha
                 )
         }
         _ => message(404, "Страница не найдена"),
-    };
-    let _ = request.respond(response);
+    }
 }
 
 fn valid_id(id: &str) -> bool {
@@ -341,43 +443,65 @@ fn photo_path(folder: &Path, id: &str, mime: &str) -> PathBuf {
 }
 
 fn receive_video(
-    request: &mut Request,
+    headers: &HeaderMap,
+    bytes: &[u8],
     folder: &Path,
     shared: &Mutex<State>,
     id: &str,
 ) -> Result<Video> {
-    let length = request.body_length().context("Неизвестный размер блока видео")?;
-    ensure!((1..=MAX_CHUNK).contains(&length), "Неверный размер блока видео");
+    let length = bytes.len();
+    ensure!(
+        (1..=MAX_CHUNK).contains(&length),
+        "Неверный размер блока видео"
+    );
     let number = |name: &'static str| -> Result<u64> {
-        let header = request.headers().iter().find(|h| h.field.equiv(name))
+        let header = headers
+            .get(name)
             .context("В запросе отсутствует размер или позиция блока видео")?;
-        Ok(header.value.as_str().parse()?)
+        Ok(header.to_str()?.parse()?)
     };
     let offset = number("X-Video-Offset")?;
     let total = number("X-Video-Length")?;
-    ensure!((1..=MAX_VIDEO).contains(&total), "Размер видео должен быть до 512 МиБ");
-    ensure!(offset <= total && length as u64 <= total - offset, "Неверная позиция блока видео");
-    let mut bytes = Vec::with_capacity(length);
-    request.as_reader().take(length as u64).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() == length, "Блок видео передан не полностью");
-
+    ensure!(
+        (1..=MAX_VIDEO).contains(&total),
+        "Размер видео должен быть до 512 МиБ"
+    );
+    ensure!(
+        offset <= total && length as u64 <= total - offset,
+        "Неверная позиция блока видео"
+    );
     let mut state = shared.lock().unwrap();
     let mut video = state.videos.get(id).copied().unwrap_or(Video {
-        bytes: 0, total, complete: false,
+        bytes: 0,
+        total,
+        complete: false,
     });
     ensure!(video.total == total, "Размер видео изменился");
     if offset < video.bytes {
-        ensure!(offset + length as u64 <= video.bytes, "Блок перекрывает конец видео");
+        ensure!(
+            offset + length as u64 <= video.bytes,
+            "Блок перекрывает конец видео"
+        );
         return Ok(video);
     }
-    ensure!(offset == video.bytes && !state.finished, "Съёмка завершена или пропущен блок видео");
-    ensure!(state.videos.contains_key(id) || state.videos.len() < 4, "Не более четырёх видео в сессии");
+    ensure!(
+        offset == video.bytes && !state.finished,
+        "Съёмка завершена или пропущен блок видео"
+    );
+    ensure!(
+        state.videos.contains_key(id) || state.videos.len() < 4,
+        "Не более четырёх видео в сессии"
+    );
     let partial = folder.join(format!("{id}.part"));
-    let mut file = fs::OpenOptions::new().create(true).truncate(false).write(true).open(&partial)?;
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&partial)?;
     // A failed write or rename can be retried from the last acknowledged offset.
     file.set_len(offset)?;
     file.seek(SeekFrom::Start(offset))?;
-    file.write_all(&bytes)?;
+    file.write_all(bytes)?;
     drop(file);
     video.bytes += length as u64;
     if video.bytes == total {
@@ -413,51 +537,35 @@ fn thumbnail(folder: &Path, photo: &Photo) -> Result<Vec<u8>> {
 }
 
 fn receive_photo(
-    request: &mut Request,
+    headers: &HeaderMap,
+    bytes: &[u8],
     folder: &Path,
     shared: &Mutex<State>,
     id: &str,
 ) -> Result<Photo> {
     ensure!(valid_id(id), "Недопустимый номер кадра");
-    let length = request.body_length().context("Неизвестный размер кадра")?;
+    let length = bytes.len();
     ensure!(
         (20..=MAX_FRAME).contains(&length),
         "Размер кадра должен быть от 20 байт до 16 МиБ"
     );
-    let header = |name: &'static str| {
-        request
-            .headers()
-            .iter()
-            .find(|h| h.field.equiv(name))
-            .map(|h| h.value.as_str().to_owned())
-    };
+    let header = |name: &'static str| headers.get(name).and_then(|value| value.to_str().ok());
     let expected = header("X-Photo-Sha256");
     let mode = header("X-Scan-Mode");
     {
-        let mut state = shared.lock().unwrap();
-        ensure!(!state.finished, "Съёмка завершена");
-        state.pending += 1;
-    }
-    let frame = (|| {
-        let mut bytes = Vec::with_capacity(length);
-        request
-            .as_reader()
-            .take((length + 1) as u64)
-            .read_to_end(&mut bytes)?;
-        ensure!(bytes.len() == length, "Кадр передан не полностью");
-        let format = image::guess_format(&bytes).context("Кадр должен быть в JPEG или PNG")?;
+        let format = image::guess_format(bytes).context("Кадр должен быть в JPEG или PNG")?;
         let mime = match format {
             image::ImageFormat::Jpeg => "image/jpeg",
             image::ImageFormat::Png => "image/png",
             _ => bail!("Поддерживаются фотографии JPEG и PNG"),
         };
-        let image = image::ImageReader::with_format(std::io::Cursor::new(&bytes), format);
+        let image = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
         let (w, h) = image.into_dimensions()?;
         ensure!(
             w >= 128 && h >= 128 && w <= 12_000 && h <= 12_000,
             "Размеры кадра вне диапазона"
         );
-        let digest = format!("{:x}", Sha256::digest(&bytes));
+        let digest = format!("{:x}", Sha256::digest(bytes));
         if let Some(expected) = expected {
             ensure!(expected == digest, "Контрольная сумма кадра не совпала");
         }
@@ -476,7 +584,7 @@ fn receive_photo(
         );
         let path = photo_path(folder, id, mime);
         let mut temp = tempfile::NamedTempFile::new_in(folder)?;
-        temp.write_all(&bytes)?;
+        temp.write_all(bytes)?;
         temp.persist_noclobber(path)?;
         let photo = Photo {
             id: id.into(),
@@ -490,14 +598,10 @@ fn receive_photo(
             state.mode = mode.chars().take(48).collect();
         }
         Ok(photo)
-    })();
-    shared.lock().unwrap().pending -= 1;
-    frame
+    }
 }
 
-type Reply = Response<std::io::Cursor<Vec<u8>>>;
-
-fn json(code: u16, value: &impl Serialize) -> Reply {
+fn json(code: u16, value: &impl Serialize) -> Response {
     payload(
         code,
         "application/json; charset=utf-8",
@@ -505,18 +609,16 @@ fn json(code: u16, value: &impl Serialize) -> Reply {
     )
 }
 
-fn message(code: u16, text: &str) -> Reply {
+fn message(code: u16, text: &str) -> Response {
     json(code, &serde_json::json!({"message": text}))
 }
 
-fn payload(code: u16, kind: &str, bytes: Vec<u8>) -> Reply {
-    let header = |name, value| Header::from_bytes(name, value).unwrap();
-    Response::from_data(bytes).with_status_code(StatusCode(code))
-        .with_header(header("Content-Type", kind))
-        .with_header(header("Cache-Control", "no-store"))
-        .with_header(header("Referrer-Policy", "no-referrer"))
-        .with_header(header("X-Content-Type-Options", "nosniff"))
-        .with_header(header("Content-Security-Policy", "default-src 'self'; img-src 'self' blob:; media-src 'self' blob:; frame-ancestors 'none'"))
+fn payload(code: u16, kind: &'static str, bytes: Vec<u8>) -> Response {
+    let mut reply = transport::response(code, kind, bytes);
+    reply.headers_mut().insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(
+        "default-src 'self'; img-src 'self' blob:; media-src 'self' blob:; frame-ancestors 'none'",
+    ));
+    reply
 }
 
 #[cfg(test)]
@@ -557,10 +659,14 @@ mod tests {
         let session = Session::start(Ipv4Addr::LOCALHOST, None, eframe::egui::Context::default())?;
         let route = format!("{}video/clip-0001", session.address);
         let send = |offset: &str, body: &[u8]| {
-            ureq::post(&route).header("X-Video-Offset", offset)
-                .header("X-Video-Length", "6").send(body)
+            ureq::post(&route)
+                .header("X-Video-Offset", offset)
+                .header("X-Video-Length", "6")
+                .send(body)
         };
-        assert!(ureq::post(format!("{}finish", session.address)).send_empty().is_err());
+        assert!(ureq::post(format!("{}finish", session.address))
+            .send_empty()
+            .is_err());
         assert!(send("3", b"def").is_err());
         send("0", b"abc")?;
         send("0", b"abc")?;
@@ -570,7 +676,10 @@ mod tests {
         let state = session.state.lock().unwrap();
         assert!(state.finished && state.ready());
         assert_eq!(state.revision, 1);
-        assert_eq!(fs::read(session.folder.join("videos/clip-0001.video"))?, b"abcdef");
+        assert_eq!(
+            fs::read(session.folder.join("videos/clip-0001.video"))?,
+            b"abcdef"
+        );
         assert!(!session.folder.join("videos/clip-0001.part").exists());
         Ok(())
     }

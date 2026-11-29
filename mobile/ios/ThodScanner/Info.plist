@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDisplayName</key>
+    <string>ThodScanner</string>
+    <key>CFBundleVersion</key>
+    <string>2</string>
+    <key>CFBundleIcons</key>
+    <dict>
+        <key>CFBundlePrimaryIcon</key>
+        <dict>
+            <key>CFBundleIconFiles</key>
+            <array><string>AppIcon60</string></array>
+        </dict>
+    </dict>
+    <key>CFBundleIcons~ipad</key>
+    <dict>
+        <key>CFBundlePrimaryIcon</key>
+        <dict>
+            <key>CFBundleIconFiles</key>
+            <array><string>AppIcon76</string><string>AppIcon83.5</string></array>
+        </dict>
+    </dict>
+    <key>NSCameraUsageDescription</key>
+    <string>Камера и LiDAR используются для сканирования объектов.</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Кадры сканирования передаются в Thod3D на вашем компьютере.</string>
+    <key>CFBundleURLTypes</key>
+    <array><dict>
+        <key>CFBundleURLSchemes</key>
+        <array><string>thodscan</string></array>
+    </dict></array>
+</dict>
+</plist>
