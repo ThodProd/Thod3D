@@ -99,7 +99,7 @@ async fn upload(State(inbox): State<Arc<Inbox>>, request: axum::extract::Request
         );
     };
     let Ok(filename) = filename(request.headers()) else {
-        return message(422, "Выберите файл STL, OBJ или PLY");
+        return message(422, "Выберите файл GLB, STL, OBJ или PLY");
     };
     if request
         .headers()
@@ -148,7 +148,7 @@ fn filename(headers: &axum::http::HeaderMap) -> Result<String> {
     let name = String::from_utf8(STANDARD.decode(encoded)?)?;
     let (stem, extension) = name.rsplit_once('.').context("Нет расширения")?;
     let extension = extension.to_ascii_lowercase();
-    if !matches!(extension.as_str(), "stl" | "obj" | "ply") {
+    if !matches!(extension.as_str(), "glb" | "stl" | "obj" | "ply") {
         bail!("Недопустимый формат");
     }
     let stem: String = stem
@@ -237,6 +237,72 @@ pub(super) fn addresses() -> Vec<Ipv4Addr> {
 mod tests {
     use super::*;
     use ureq::tls::{Certificate, RootCerts, TlsConfig};
+
+    #[test]
+    fn received_glb_keeps_the_embedded_texture() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let mut bin = Vec::new();
+        let positions = [[0_f32, 0., 0.], [0.1, 0., 0.], [0., 0.1, 0.]];
+        let uv = [[0.2_f32, 0.2], [0.8, 0.2], [0.2, 0.8]];
+        for (position, uv) in positions.into_iter().zip(uv) {
+            for value in position.into_iter().chain([0., 0., 1.]).chain(uv) {
+                bin.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        let image_offset = bin.len();
+        let pixels = image::RgbImage::from_pixel(4, 4, image::Rgb([231, 136, 40]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        pixels.write_to(&mut png, image::ImageFormat::Png)?;
+        bin.extend(png.into_inner());
+        let image_length = bin.len() - image_offset;
+        let document = serde_json::json!({
+            "asset": {"version": "2.0", "generator": "ThodScanner"},
+            "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+            "meshes": [{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":0}]}],
+            "materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}}],
+            "textures":[{"source":0}], "images":[{"bufferView":1,"mimeType":"image/png"}],
+            "buffers":[{"byteLength":bin.len()}],
+            "bufferViews":[
+                {"buffer":0,"byteOffset":0,"byteLength":image_offset,"byteStride":32,"target":34962},
+                {"buffer":0,"byteOffset":image_offset,"byteLength":image_length}
+            ],
+            "accessors":[
+                {"bufferView":0,"byteOffset":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[0.1,0.1,0]},
+                {"bufferView":0,"byteOffset":12,"componentType":5126,"count":3,"type":"VEC3"},
+                {"bufferView":0,"byteOffset":24,"componentType":5126,"count":3,"type":"VEC2"}
+            ]
+        });
+        let mut json = serde_json::to_vec(&document)?;
+        json.resize(json.len().next_multiple_of(4), b' ');
+        bin.resize(bin.len().next_multiple_of(4), 0);
+        let mut glb = Vec::new();
+        for value in [
+            0x46546C67,
+            2,
+            (28 + json.len() + bin.len()) as u32,
+            json.len() as u32,
+            0x4E4F534A,
+        ] {
+            glb.extend_from_slice(&value.to_le_bytes());
+        }
+        glb.extend_from_slice(&json);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E4942_u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("x-model-name", STANDARD.encode("Модель.glb").parse()?);
+        let model = preview(folder.path(), filename(&headers)?, &glb)?;
+        let part = &model.preview.parts[0];
+        assert_eq!(part.mesh.tris.len(), 1);
+        assert_eq!(
+            part.render_texture()
+                .context("Текстура GLB потеряна")?
+                .image
+                .width,
+            4
+        );
+        Ok(())
+    }
 
     #[test]
     fn receive_over_https_retries_invalid_files_and_keeps_only_the_accepted_model() -> Result<()> {

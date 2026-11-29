@@ -8,6 +8,8 @@ struct ScanMesh: Sendable {
         let b: SIMD3<Float>
         let c: SIMD3<Float>
         let normal: SIMD3<Float>
+        var color: SIMD3<Float>? = nil
+        var center: SIMD3<Float> { (a + b + c) / 3 }
 
         init?(_ a: SIMD3<Float>, _ b: SIMD3<Float>, _ c: SIMD3<Float>) {
             let cross = simd_cross(b - a, c - a)
@@ -63,34 +65,51 @@ struct ScanMesh: Sendable {
     }
 
     @MainActor
-    func geometry(overlay: Bool) -> SCNGeometry? {
+    func geometry(texture: ScanTexture? = nil) -> SCNGeometry? {
         guard !triangles.isEmpty else { return nil }
         func vector(_ v: SIMD3<Float>) -> SCNVector3 { SCNVector3(v.x, v.y, v.z) }
         let vertices = triangles.flatMap { [vector($0.a), vector($0.b), vector($0.c)] }
-        let normals = triangles.flatMap { face in Array(repeating: vector(face.normal), count: 3) }
-        let indices = (0..<vertices.count).map(UInt32.init)
-        let element = SCNGeometryElement(indices: indices, primitiveType: .triangles)
-        let geometry = SCNGeometry(
-            sources: [SCNGeometrySource(vertices: vertices), SCNGeometrySource(normals: normals)],
-            elements: [element]
-        )
-        let material = SCNMaterial()
-        material.diffuse.contents = UIColor.systemTeal
-        material.isDoubleSided = true
-        if overlay {
-            material.fillMode = .lines
-            material.lightingModel = .constant
-            material.transparency = 0.75
+        let normals = triangles.flatMap { Array(repeating: vector($0.normal), count: 3) }
+        var sources = [SCNGeometrySource(vertices: vertices), SCNGeometrySource(normals: normals)]
+        if let texture {
+            let uv = triangles.indices.flatMap(texture.coordinates)
+            sources.append(SCNGeometrySource(textureCoordinates: uv.map { CGPoint(x: CGFloat($0.x), y: CGFloat($0.y)) }))
+        } else {
+            let rgb = triangles.flatMap { face in
+                let color = face.color ?? ScanTexture.neutral
+                return Array(repeating: [color.x, color.y, color.z, 1], count: 3).flatMap { $0 }
+            }
+            let colors = rgb.withUnsafeBytes { Data($0) }
+            sources.append(SCNGeometrySource(data: colors, semantic: .color, vectorCount: vertices.count,
+                                             usesFloatComponents: true, componentsPerVector: 4,
+                                             bytesPerComponent: 4, dataOffset: 0, dataStride: 16))
         }
+        return Self.geometry(sources: sources, vertexCount: vertices.count, jpeg: texture?.jpeg)
+    }
+
+    @MainActor
+    static func geometry(sources: [SCNGeometrySource], vertexCount: Int, jpeg: Data?) -> SCNGeometry {
+        let indices = (0..<vertexCount).map(UInt32.init)
+        let element = SCNGeometryElement(indices: indices, primitiveType: .triangles)
+        let geometry = SCNGeometry(sources: sources, elements: [element])
+        let material = SCNMaterial()
+        if let jpeg, let image = UIImage(data: jpeg) {
+            material.diffuse.contents = image
+        } else {
+            material.diffuse.contents = UIColor.white
+        }
+        material.diffuse.mipFilter = .none
+        material.lightingModel = .lambert
+        material.isDoubleSided = true
         geometry.materials = [material]
         return geometry
     }
 
     @MainActor
-    func preview() -> SCNScene {
+    static func preview(_ geometry: SCNGeometry?) -> SCNScene {
         let scene = SCNScene()
-        scene.background.contents = UIColor.secondarySystemBackground
-        guard let geometry = geometry(overlay: false) else { return scene }
+        scene.background.contents = UIColor(red: 0.055, green: 0.08, blue: 0.12, alpha: 1)
+        guard let geometry else { return scene }
         let model = SCNNode(geometry: geometry)
         scene.rootNode.addChildNode(model)
         let (lo, hi) = model.boundingBox
@@ -100,37 +119,9 @@ struct ScanMesh: Sendable {
         let camera = SCNNode()
         camera.camera = SCNCamera()
         camera.camera?.zNear = 0.005
-        camera.position = SCNVector3(0, 0, max(0.03, extent * 2.3))
+        camera.position = SCNVector3(extent * 0.8, extent * 0.65, max(0.03, extent * 2.0))
+        camera.look(at: SCNVector3Zero)
         scene.rootNode.addChildNode(camera)
         return scene
-    }
-
-    func save() throws -> URL {
-        guard !triangles.isEmpty else { throw CocoaError(.fileWriteUnknown) }
-        let folder = documentsFolder()
-        let tag = UUID().uuidString.prefix(6).lowercased()
-        let name = "Скан-\(Date().formatted(.iso8601.year().month().day()))-\(tag).stl"
-        let url = folder.appendingPathComponent(name)
-        var bytes = Data(repeating: 0, count: 80)
-        bytes.reserveCapacity(84 + triangles.count * 50)
-        bytes.little(UInt32(triangles.count))
-        for face in triangles {
-            for (vector, scale) in [(face.normal, Float(1)), (face.a, 1000), (face.b, 1000), (face.c, 1000)] {
-                // ARKit Y-up, Thod3D Z-up. STL coordinates use millimetres.
-                bytes.little((vector.x * scale).bitPattern)
-                bytes.little((-vector.z * scale).bitPattern)
-                bytes.little((vector.y * scale).bitPattern)
-            }
-            bytes.little(UInt16(0))
-        }
-        try bytes.write(to: url, options: .atomic)
-        return url
-    }
-}
-
-private extension Data {
-    mutating func little<T: FixedWidthInteger>(_ value: T) {
-        var ordered = value.littleEndian
-        Swift.withUnsafeBytes(of: &ordered) { append(contentsOf: $0) }
     }
 }

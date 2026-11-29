@@ -10,7 +10,9 @@ struct SendModelView: View {
     @State private var file: URL?
     @State private var importing = false
     @State private var message = ""
-    private let formats = ["stl", "obj", "ply"]
+    init(initialFile: URL? = nil) {
+        _file = State(initialValue: initialFile)
+    }
 
     var body: some View {
         NavigationView {
@@ -47,12 +49,9 @@ struct SendModelView: View {
         }
         .navigationViewStyle(.stack)
         .onAppear {
-            saved = ((try? FileManager.default.contentsOfDirectory(
-                at: documentsFolder(), includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
-            )) ?? []).filter { formats.contains($0.pathExtension.lowercased()) }
-                .sorted { $0.lastPathComponent > $1.lastPathComponent }
+            saved = ModelFile.list()
         }
-        .fileImporter(isPresented: $importing, allowedContentTypes: formats.compactMap { UTType(filenameExtension: $0) }) { result in
+        .fileImporter(isPresented: $importing, allowedContentTypes: ModelFile.formats.compactMap { UTType(filenameExtension: $0) }) { result in
             switch result {
             case .success(let url):
                 file = url
@@ -175,8 +174,4 @@ private final class ModelTransfer: ObservableObject {
             status = "Не удалось передать модель. Проверьте локальную сеть и откройте новый QR-код в Thod3D."
         }
     }
-}
-
-func documentsFolder() -> URL {
-    FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
 }

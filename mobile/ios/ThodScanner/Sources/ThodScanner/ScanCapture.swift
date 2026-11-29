@@ -10,14 +10,30 @@ final class ScanCapture: ObservableObject {
     @Published private(set) var status = "Нажмите «Начать сканирование»."
     @Published private(set) var scene = SCNScene()
     @Published private(set) var saving = false
-    @Published private(set) var saved = false
+    @Published private(set) var savedFile: URL?
+    @Published private(set) var finishing = false
+
+    let liveScene = SCNScene()
+    let liveModel = SCNNode()
+    private let liveCamera = SCNNode()
 
     let session = ARSession()
-    let overlay = SCNNode()
+    private var colors = ScanColors()
+    private var texture: ScanTexture?
+    private var bake: Task<ScanTexture?, Never>?
+    private var bakeRevision = 0
     private var samples: Task<Void, Never>?
     private var center: SIMD3<Float>?
     private var radius: Float = 0.35
     private var lastFrame: TimeInterval = -1
+
+    init() {
+        liveScene.background.contents = UIColor(red: 0.055, green: 0.08, blue: 0.12, alpha: 1)
+        liveCamera.camera = SCNCamera()
+        liveCamera.camera?.zNear = 0.005
+        liveScene.rootNode.addChildNode(liveModel)
+        liveScene.rootNode.addChildNode(liveCamera)
+    }
 
     func start(width: Float, fresh: Bool) async {
         guard !scanning, !saving else { return }
@@ -30,18 +46,26 @@ final class ScanCapture: ObservableObject {
             status = "Разрешите доступ к камере в настройках iPhone."
             return
         }
+        guard !Task.isCancelled, !scanning else { return }
+        bake?.cancel()
+        bakeRevision += 1
+        finishing = false
+        texture = nil
         let config = ARWorldTrackingConfiguration()
         config.sceneReconstruction = .mesh
         config.frameSemantics = .sceneDepth
         if fresh {
             center = nil
             mesh = ScanMesh()
-            overlay.geometry = nil
+            colors = ScanColors()
+            liveModel.geometry = nil
             radius = width / 2
+            liveCamera.position = SCNVector3(radius * 0.95, radius * 0.8, radius * 3.5)
+            liveCamera.look(at: SCNVector3Zero)
             lastFrame = -1
         }
         session.run(config, options: fresh ? [.resetTracking, .removeExistingAnchors, .resetSceneReconstruction] : [])
-        saved = false
+        savedFile = nil
         scanning = true
         status = center == nil ? "Наведите прицел на предмет." : "Медленно обходите предмет."
         samples = Task {
@@ -58,8 +82,35 @@ final class ScanCapture: ObservableObject {
         samples = nil
         session.pause()
         scanning = false
-        scene = mesh.preview()
-        status = mesh.triangles.isEmpty ? "Сетка пока пуста. Продолжите сканирование." : "Поверните модель, чтобы проверить результат."
+        scene = ScanMesh.preview(mesh.geometry())
+        guard let center, !mesh.triangles.isEmpty else {
+            status = "Сетка пока пуста. Продолжите сканирование."
+            return
+        }
+        let frames = colors.frames
+        guard !frames.isEmpty else {
+            status = "Можно повернуть и сохранить модель."
+            return
+        }
+        status = "Готовим текстуру…"
+        finishing = true
+        let snapshot = mesh
+        let revision = bakeRevision
+        let task = Task.detached(priority: .userInitiated) {
+            ScanTexture(mesh: snapshot, center: center, frames: frames)
+        }
+        bake = task
+        Task {
+            let result = await task.value
+            guard revision == bakeRevision else { return }
+            texture = result
+            if let result {
+                scene = ScanMesh.preview(mesh.geometry(texture: result))
+            }
+            finishing = false
+            bake = nil
+            status = result == nil ? "Для текстуры снимите предмет с других сторон." : "Поверните модель, чтобы рассмотреть текстуру."
+        }
     }
 
     private func sample() {
@@ -74,14 +125,24 @@ final class ScanCapture: ObservableObject {
             status = "Наведите прицел на предмет с расстояния 30–200 см."
             return
         }
-        let update = ScanMesh(frame: frame, center: center, radius: radius)
+        var update = ScanMesh(frame: frame, center: center, radius: radius)
         guard !update.triangles.isEmpty else {
             status = "Медленно двигайте телефоном, чтобы LiDAR увидел поверхность."
             return
         }
+        let colorFrame = ColorFrame(frame)
+        if let colorFrame { colors.record(colorFrame) }
+        colors.paint(&update, at: center, with: colorFrame)
         mesh = update
-        overlay.position = SCNVector3(center.x, center.y, center.z)
-        overlay.geometry = mesh.geometry(overlay: true)
+        liveModel.geometry = update.geometry()
+        if let colorFrame {
+            let eye = colorFrame.position - center
+            if simd_length_squared(eye) > 0.01 {
+                let direction = simd_normalize(eye) * max(radius * 3, 0.36)
+                liveCamera.position = SCNVector3(direction.x, direction.y, direction.z)
+                liveCamera.look(at: SCNVector3Zero)
+            }
+        }
         status = "Медленно обходите предмет."
     }
 
@@ -112,15 +173,18 @@ final class ScanCapture: ObservableObject {
         return SIMD3(world.x, world.y, world.z)
     }
 
-    func save() async {
-        guard !scanning, !saving, !mesh.triangles.isEmpty else { return }
+    func save(name: String) async {
+        guard !scanning, !saving, !finishing, !mesh.triangles.isEmpty else { return }
         saving = true
         defer { saving = false }
         do {
             let snapshot = mesh
-            let file = try await Task.detached(priority: .userInitiated) { try snapshot.save() }.value
-            saved = true
-            status = "Сохранено: \(file.lastPathComponent)"
+            let texture = texture
+            let file = try await Task.detached(priority: .userInitiated) {
+                try ModelFile.save(snapshot, texture: texture, name: name)
+            }.value
+            savedFile = file
+            status = "Модель сохранена в «Мои модели»."
         } catch {
             status = "Не удалось сохранить модель: \(error.localizedDescription)"
         }
@@ -129,12 +193,10 @@ final class ScanCapture: ObservableObject {
 
 struct CameraPreview: UIViewRepresentable {
     let session: ARSession
-    var overlay: SCNNode? = nil
 
     func makeUIView(context: Context) -> ARSCNView {
         let view = ARSCNView()
         view.session = session
-        if let overlay { view.scene.rootNode.addChildNode(overlay) }
         return view
     }
 

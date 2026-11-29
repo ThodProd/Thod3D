@@ -1,97 +1,304 @@
 import SceneKit
 import SwiftUI
 
+enum ScannerStyle {
+    static let canvas = Color(red: 0.032, green: 0.049, blue: 0.075)
+    static let panel = Color(red: 0.065, green: 0.092, blue: 0.135)
+    static let accent = Color(red: 0.49, green: 0.92, blue: 0.75)
+    static let muted = Color(red: 0.63, green: 0.70, blue: 0.79)
+    static let edge = Color.white.opacity(0.10)
+}
+
+struct ScanAction: ButtonStyle {
+    var prominent = false
+    @Environment(\.isEnabled) private var enabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.subheadline.weight(.semibold))
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity, minHeight: 48)
+            .foregroundStyle(prominent ? ScannerStyle.canvas : Color.white)
+            .background(prominent ? ScannerStyle.accent : ScannerStyle.panel, in: RoundedRectangle(cornerRadius: 14))
+            .overlay { RoundedRectangle(cornerRadius: 14).strokeBorder(ScannerStyle.edge) }
+            .opacity(enabled ? (configuration.isPressed ? 0.75 : 1) : 0.42)
+    }
+}
+
+struct ScenePreview: UIViewRepresentable {
+    var scene: SCNScene
+    var interactive = true
+
+    func makeUIView(context: Context) -> SCNView {
+        let view = SCNView()
+        view.autoenablesDefaultLighting = true
+        view.antialiasingMode = .multisampling2X
+        view.allowsCameraControl = interactive
+        view.preferredFramesPerSecond = 30
+        view.backgroundColor = .clear
+        view.rendersContinuously = false
+        return view
+    }
+
+    func updateUIView(_ view: SCNView, context: Context) {
+        if view.scene !== scene {
+            view.scene = scene
+            view.pointOfView = scene.rootNode.childNodes.first(where: { $0.camera != nil })
+        }
+        view.setNeedsDisplay()
+    }
+}
+
 struct ContentView: View {
     @Environment(\.scenePhase) private var phase
     @StateObject private var scanner = ScanCapture()
     @State private var width = 0.7
-    @State private var sendModel = false
+    @State private var library = false
+    @State private var send = false
+    @State private var naming = false
     @State private var confirmNew = false
+    @State private var modelName = ""
+
+    private var result: Bool { !scanner.mesh.triangles.isEmpty && !scanner.scanning }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("ThodScanner").font(.title.bold())
-            preview
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .clipShape(RoundedRectangle(cornerRadius: 16))
-            Text(scanner.status).font(.headline)
-            if !scanner.mesh.triangles.isEmpty {
-                Text("Треугольников: \(scanner.mesh.triangles.count)").foregroundStyle(.secondary)
-            }
-            if !scanner.scanning && (scanner.mesh.triangles.isEmpty || scanner.saved) {
-                VStack(alignment: .leading) {
-                    Text("Область захвата: \(Int(width * 100)) см")
-                    Slider(value: $width, in: 0.3...2.0, step: 0.1)
-                        .accessibilityLabel("Сторона области захвата")
+        VStack(spacing: 0) {
+            if library {
+                ModelLibrary()
+            } else {
+                VStack(spacing: 12) {
+                    header
+                    viewfinder
+                    scanPanel
                 }
+                .padding(.horizontal, 18)
+                .padding(.top, 8)
+                .padding(.bottom, 12)
             }
-            controls
+            tabBar
         }
-        .padding()
-        .onChange(of: phase) { value in
-            if value == .background { scanner.stop() }
-        }
-        .sheet(isPresented: $sendModel) { SendModelView() }
+        .background(ScannerStyle.canvas.ignoresSafeArea())
+        .preferredColorScheme(.dark)
+        .tint(ScannerStyle.accent)
+        .onChange(of: phase) { if $0 == .background { scanner.stop() } }
+        .sheet(isPresented: $send) { SendModelView() }
+        .sheet(isPresented: $naming) { nameSheet }
         .alert("Начать новый скан?", isPresented: $confirmNew) {
             Button("Начать заново", role: .destructive) { start(fresh: true) }
             Button("Отмена", role: .cancel) {}
         } message: {
-            Text("Текущий скан ещё не сохранён.")
+            Text("Текущая модель ещё не сохранена.")
         }
     }
 
-    @ViewBuilder
-    private var preview: some View {
-        if scanner.scanning {
-            CameraPreview(session: scanner.session, overlay: scanner.overlay)
-                .overlay {
-                    Image(systemName: "plus")
-                        .font(.title2.bold())
-                        .foregroundStyle(.white)
-                        .shadow(radius: 3)
-                        .accessibilityHidden(true)
-                }
-        } else if !scanner.mesh.triangles.isEmpty {
-            SceneView(scene: scanner.scene, options: [.allowsCameraControl, .autoenablesDefaultLighting])
-        } else {
-            Rectangle()
-                .fill(.quaternary)
-                .overlay {
-                    Image(systemName: "viewfinder")
-                        .font(.system(size: 64))
-                        .foregroundStyle(.secondary)
-                }
+    private var header: some View {
+        HStack(spacing: 11) {
+            Image(systemName: "viewfinder")
+                .font(.system(size: 23, weight: .semibold))
+                .foregroundStyle(ScannerStyle.accent)
+                .frame(width: 42, height: 42)
+                .background(ScannerStyle.panel, in: RoundedRectangle(cornerRadius: 13))
+            VStack(alignment: .leading, spacing: 2) {
+                Text("ThodScanner").font(.title3.weight(.bold))
+                Text(result ? "Предпросмотр модели" : "3D-сканирование").font(.caption).foregroundStyle(ScannerStyle.muted)
+            }
+            Spacer()
+            if scanner.scanning {
+                Label("Захват", systemImage: "circle.fill")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(ScannerStyle.accent)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(ScannerStyle.panel, in: Capsule())
+                    .accessibilityLabel("Идёт захват")
+            }
         }
     }
 
-    @ViewBuilder
-    private var controls: some View {
-        if scanner.scanning {
-            Button("Стоп") { scanner.stop() }
-                .buttonStyle(.borderedProminent)
-                .tint(.red)
-        } else {
-            HStack {
-                if scanner.mesh.triangles.isEmpty || scanner.saved {
-                    Button(scanner.saved ? "Новый скан" : "Начать сканирование") {
-                        start(fresh: true)
-                    }.buttonStyle(.borderedProminent)
-                } else {
-                    Button("Сохранить модель") { Task { await scanner.save() } }
-                        .buttonStyle(.borderedProminent)
+    private var viewfinder: some View {
+        ZStack {
+            if scanner.scanning {
+                CameraPreview(session: scanner.session)
+                RoundedRectangle(cornerRadius: 14)
+                    .strokeBorder(.white.opacity(0.78), style: StrokeStyle(lineWidth: 1, dash: [12, 8]))
+                    .frame(width: 60, height: 60)
+                    .overlay { Image(systemName: "plus").font(.subheadline.weight(.semibold)).foregroundStyle(.white) }
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            } else if result {
+                ScenePreview(scene: scanner.scene)
+            } else {
+                RadialGradient(colors: [ScannerStyle.panel, ScannerStyle.canvas],
+                               center: .center, startRadius: 30, endRadius: 280)
+                VStack(spacing: 12) {
+                    Image(systemName: "cube.transparent")
+                        .font(.system(size: 72, weight: .ultraLight))
+                        .foregroundStyle(ScannerStyle.accent)
+                    Text("Новый скан").font(.title3.weight(.semibold))
+                }
+                .accessibilityAddTraits(.isHeader)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipped()
+        .overlay(alignment: .bottomTrailing) {
+            if scanner.scanning {
+                liveCard.padding(10)
+            } else if result {
+                Text("\(scanner.mesh.triangles.count.formatted()) граней")
+                    .font(.caption.monospacedDigit())
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(ScannerStyle.canvas.opacity(0.8), in: Capsule())
+                    .padding(10)
+                    .allowsHitTesting(false)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 20))
+        .overlay { RoundedRectangle(cornerRadius: 20).strokeBorder(ScannerStyle.edge) }
+    }
+
+    private var liveCard: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if scanner.mesh.triangles.isEmpty {
+                Image(systemName: "cube.transparent")
+                    .font(.title)
+                    .foregroundStyle(ScannerStyle.muted)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScenePreview(scene: scanner.liveScene, interactive: false)
+            }
+            Text("Модель в цвете")
+                .font(.caption2.weight(.semibold))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 6)
+        }
+        .frame(width: 128, height: 120)
+        .background(ScannerStyle.panel, in: RoundedRectangle(cornerRadius: 13))
+        .clipShape(RoundedRectangle(cornerRadius: 13))
+        .overlay { RoundedRectangle(cornerRadius: 13).strokeBorder(ScannerStyle.edge) }
+        .allowsHitTesting(false)
+    }
+
+    private var scanPanel: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if scanner.finishing || scanner.saving {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(scanner.saving ? "Сохраняем модель…" : scanner.status)
+                }
+                .font(.caption).foregroundStyle(ScannerStyle.muted)
+            } else {
+                Text(scanner.status).font(.caption).foregroundStyle(ScannerStyle.muted)
+            }
+            if scanner.scanning {
+                Button {
+                    scanner.stop()
+                } label: {
+                    Label("Стоп", systemImage: "stop.fill")
+                }.buttonStyle(ScanAction(prominent: true))
+            } else if result && scanner.savedFile == nil {
+                HStack(spacing: 10) {
                     Button("Продолжить") { start(fresh: false) }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(ScanAction())
+                        .disabled(scanner.saving)
+                    Button("Сохранить модель") {
+                        modelName = ""
+                        naming = true
+                    }
+                    .buttonStyle(ScanAction(prominent: true))
+                    .disabled(scanner.saving || scanner.finishing)
                 }
-            }.disabled(scanner.saving)
-            HStack {
-                Button("Отправить в редактор") { sendModel = true }
-                    .buttonStyle(.bordered)
-                if !scanner.mesh.triangles.isEmpty && !scanner.saved {
-                    Button("Новый скан") { confirmNew = true }
-                        .buttonStyle(.bordered)
+            } else {
+                if !result {
+                    HStack {
+                        Text("Область захвата").font(.subheadline.weight(.medium))
+                        Spacer()
+                        Text("\(Int((width * 100).rounded())) см")
+                            .font(.subheadline.monospacedDigit()).foregroundStyle(ScannerStyle.accent)
+                    }
+                    Slider(value: $width, in: 0.3...2.0, step: 0.1).accessibilityLabel("Область захвата")
                 }
-            }.disabled(scanner.saving)
+                HStack(spacing: 10) {
+                    Button(result ? "Новый скан" : "Начать сканирование") { start(fresh: true) }
+                        .buttonStyle(ScanAction(prominent: true))
+                    if result {
+                        Button("Мои модели") { library = true }.buttonStyle(ScanAction())
+                    }
+                }
+            }
         }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(ScannerStyle.panel.opacity(0.70), in: RoundedRectangle(cornerRadius: 17))
+        .overlay { RoundedRectangle(cornerRadius: 17).strokeBorder(ScannerStyle.edge) }
+    }
+
+    private var tabBar: some View {
+        HStack(spacing: 0) {
+            tab("Сканер", "viewfinder", selected: !library) { library = false }
+            tab("Мои модели", "square.stack.3d.up", selected: library) {
+                scanner.stop()
+                library = true
+            }
+            tab("В редактор", "qrcode", selected: false) {
+                scanner.stop()
+                send = true
+            }
+            if result && scanner.savedFile == nil {
+                tab("Заново", "plus.square", selected: false) { confirmNew = true }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.top, 7)
+        .background(alignment: .top) {
+            Rectangle().fill(ScannerStyle.panel)
+                .overlay(alignment: .top) { Rectangle().fill(ScannerStyle.edge).frame(height: 1) }
+                .ignoresSafeArea(edges: .bottom)
+        }
+        .disabled(scanner.saving)
+    }
+
+    private func tab(_ title: String, _ icon: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 5) {
+                Image(systemName: icon).font(.system(size: 20, weight: .medium))
+                Text(title).font(.caption2.weight(.semibold)).lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, minHeight: 45)
+            .foregroundStyle(selected ? ScannerStyle.accent : ScannerStyle.muted)
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private var nameSheet: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack {
+                Text("Сохранить модель").font(.title2.bold())
+                Spacer()
+                Button { naming = false } label: {
+                    Image(systemName: "xmark.circle.fill").font(.title3)
+                }.accessibilityLabel("Закрыть")
+            }
+            TextField("Имя модели", text: $modelName)
+                .padding(14)
+                .background(ScannerStyle.panel, in: RoundedRectangle(cornerRadius: 12))
+                .submitLabel(.done)
+                .onSubmit(save)
+            Button("Сохранить в «Мои модели»", action: save)
+                .buttonStyle(ScanAction(prominent: true))
+                .disabled(modelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            Spacer()
+        }
+        .padding(22)
+        .background(ScannerStyle.canvas.ignoresSafeArea())
+    }
+
+    private func save() {
+        guard !modelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let name = modelName
+        naming = false
+        Task { await scanner.save(name: name) }
     }
 
     private func start(fresh: Bool) {
