@@ -1349,13 +1349,13 @@ impl App {
                 {
                     self.market.open = !self.market.open;
                 }
-                if button(ui, Icon::Face, "3D-сканирование", self.scanner.open)
+                if button(ui, Icon::Face, "Модель с iPhone", self.scanner.open)
                     .on_hover_text(
-                        "Подключить телефон по QR-коду и построить 3D-модель из фотографий.",
+                        "Принять готовую 3D-модель из ThodScanner по QR-коду.",
                     )
                     .clicked()
                 {
-                    self.scanner.toggle(ui.ctx());
+                    self.scanner.toggle();
                 }
                 if ui
                     .add_enabled_ui(

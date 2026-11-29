@@ -17,15 +17,6 @@ pub(super) struct LocalCertificate {
 }
 
 impl LocalCertificate {
-    #[cfg(test)]
-    pub(super) fn loopback() -> Result<(Tls, Vec<u8>)> {
-        let folder = tempfile::tempdir()?;
-        let ip = Ipv4Addr::LOCALHOST;
-        let cert = Self::prepare_at(ip, &folder.path().join("loopback.json"))?;
-        let root = cert.root.clone();
-        Ok((cert.tls(ip), root))
-    }
-
     fn load(path: &std::path::Path) -> Option<Self> {
         let bytes = fs::read(path).ok()?;
         let certificate: Self = serde_json::from_slice(&bytes).ok()?;
@@ -36,7 +27,7 @@ impl LocalCertificate {
         Self::prepare_at(ip, &folder().join(format!("{ip}.json")))
     }
 
-    fn prepare_at(ip: Ipv4Addr, path: &std::path::Path) -> Result<Self> {
+    pub(super) fn prepare_at(ip: Ipv4Addr, path: &std::path::Path) -> Result<Self> {
         if let Some(certificate) = Self::load(path) {
             return Ok(certificate);
         }
@@ -74,37 +65,13 @@ impl LocalCertificate {
         Ok(certificate)
     }
 
-    pub fn export(&self, file: PathBuf, ios: bool) -> Result<()> {
-        if !ios {
-            return Ok(fs::write(file, &self.root)?);
-        }
-        use base64::{engine::general_purpose::STANDARD, Engine};
-        let certificate = STANDARD.encode(&self.root);
-        let profile = format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>PayloadType</key><string>Configuration</string>
-  <key>PayloadVersion</key><integer>1</integer>
-  <key>PayloadIdentifier</key><string>com.thodprod.thod3d.camera</string>
-  <key>PayloadUUID</key><string>CF0836F2-CD3D-44A5-BB74-3A628A515C7C</string>
-  <key>PayloadDisplayName</key><string>Thod3D Camera</string>
-  <key>PayloadContent</key><array><dict>
-    <key>PayloadType</key><string>com.apple.security.root</string>
-    <key>PayloadVersion</key><integer>1</integer>
-    <key>PayloadIdentifier</key><string>com.thodprod.thod3d.camera.root</string>
-    <key>PayloadUUID</key><string>65DE5984-7DF5-43BB-9781-CB0C09D62C62</string>
-    <key>PayloadDisplayName</key><string>Thod3D Camera CA</string>
-    <key>PayloadContent</key><data>{certificate}</data>
-  </dict></array>
-</dict></plist>"#
-        );
-        Ok(fs::write(file, profile)?)
+    #[cfg(test)]
+    pub(super) fn root(&self) -> &[u8] {
+        &self.root
     }
 
-    pub fn tls(self, ip: Ipv4Addr) -> Tls {
+    pub fn tls(self) -> Tls {
         Tls {
-            domain: ip.to_string(),
             cert: self.leaf.into_bytes(),
             key: self.key.into_bytes(),
         }
@@ -113,42 +80,4 @@ impl LocalCertificate {
 
 fn folder() -> PathBuf {
     crate::project_file::data_dir().join("camera-https")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use ureq::tls::{Certificate, RootCerts, TlsConfig};
-
-    #[test]
-    fn generated_certificate_is_reused_and_accepts_trusted_local_https() -> Result<()> {
-        let folder = tempfile::tempdir()?;
-        let path = folder.path().join("loopback.json");
-        let ip = Ipv4Addr::LOCALHOST;
-        let first = LocalCertificate::prepare_at(ip, &path)?;
-        let certificate = LocalCertificate::prepare_at(ip, &path)?;
-        assert_eq!(first.root, certificate.root);
-        let roots =
-            RootCerts::new_with_certs(&[Certificate::from_der(&certificate.root).to_owned()]);
-        let tls = TlsConfig::builder().root_certs(roots).build();
-        let agent: ureq::Agent = ureq::Agent::config_builder().tls_config(tls).build().into();
-        let session = super::super::server::Session::start(
-            ip,
-            Some(certificate.tls(ip)),
-            eframe::egui::Context::default(),
-        )?;
-        assert!(ureq::get(format!("{}status", session.address()))
-            .call()?
-            .status()
-            .is_success());
-        assert!(agent
-            .get(format!(
-                "{}status",
-                session.browser_camera().unwrap()
-            ))
-            .call()?
-            .status()
-            .is_success());
-        Ok(())
-    }
 }

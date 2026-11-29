@@ -13,7 +13,6 @@ use std::{
 };
 
 pub(super) struct Tls {
-    pub domain: String,
     pub cert: Vec<u8>,
     pub key: Vec<u8>,
 }
@@ -46,21 +45,18 @@ impl Transport {
         })
     }
 
-    pub fn listen(&self, listener: TcpListener, tls: Option<Tls>, router: Router) -> Result<()> {
+    pub fn listen(&self, listener: TcpListener, tls: Tls, router: Router) -> Result<()> {
         let runtime = self.runtime.as_ref().unwrap();
         let shutdown = self.shutdown.clone();
         let service = router.into_make_service();
         let _runtime_guard = runtime.enter();
-        if let Some(tls) = tls {
-            let config = runtime
-                .block_on(RustlsConfig::from_pem(tls.cert, tls.key))
-                .context("Не удалось загрузить сертификат HTTPS")?;
-            let server = axum_server::from_tcp_rustls(listener, config)?.handle(shutdown);
-            runtime.spawn(server.serve(service));
-        } else {
-            let server = axum_server::from_tcp(listener)?.handle(shutdown);
-            runtime.spawn(server.serve(service));
-        }
+
+        let config = runtime
+            .block_on(RustlsConfig::from_pem(tls.cert, tls.key))
+            .context("Не удалось загрузить сертификат HTTPS")?;
+        let server = axum_server::from_tcp_rustls(listener, config)?.handle(shutdown);
+        runtime.spawn(server.serve(service));
+
         Ok(())
     }
 }

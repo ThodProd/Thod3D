@@ -10,9 +10,6 @@ $target = 'x86_64-pc-windows-gnu'
 $runtimeTag = 'b12606'
 $runtimeSha = '425eeb2a94a9600dadf369a7c9c7dd0141948921efc0fa9ec7872970fffc845d'
 $runtimeName = "llama-$runtimeTag-bin-win-cpu-x64.zip"
-$ffmpegTag = 'autobuild-2026-11-27-12-42'
-$ffmpegName = 'ffmpeg-n8.1.3-41-ga8029b6528-win64-lgpl-shared-8.1'
-$ffmpegSha = 'bb63313643f91add6ab97f546c216b07378476f4953f983c9e1c8875f4ff9558'
 $root = $PSScriptRoot
 $work = Join-Path $root 'target/thodhub'
 New-Item -ItemType Directory -Path $work -Force | Out-Null
@@ -69,32 +66,6 @@ Copy-Item -LiteralPath $loader.FullName -Destination (Join-Path $stage 'app')
 $thumbnailDll = Join-Path $stage 'app/Thod3DThumbnail.dll'
 & (Get-Command g++).Source -std=c++17 -O2 -shared -static-libgcc -static-libstdc++ -o $thumbnailDll (Join-Path $root 'shell_thumbnail.cpp') -lole32 -lshell32 -luuid -lgdi32
 if ($LASTEXITCODE -or -not (Test-Path -LiteralPath $thumbnailDll)) { throw 'Не удалось собрать миниатюры Проводника' }
-$ffmpegZip = Join-Path $work "$ffmpegName.zip"
-if (-not (Test-Path -LiteralPath $ffmpegZip)) {
-    $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/$ffmpegTag/$ffmpegName.zip"
-    Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile "$ffmpegZip.part"
-    Move-Item -LiteralPath "$ffmpegZip.part" -Destination $ffmpegZip
-}
-if ((Get-FileHash -LiteralPath $ffmpegZip -Algorithm SHA256).Hash -ne $ffmpegSha) { throw 'Неверная контрольная сумма FFmpeg' }
-$ffmpegStage = Join-Path $stage 'app/ffmpeg'
-$ffmpegExtract = Join-Path $work "ffmpeg-$([guid]::NewGuid())"
-New-Item -ItemType Directory -Path $ffmpegStage | Out-Null
-Expand-Archive -LiteralPath $ffmpegZip -DestinationPath $ffmpegExtract
-$ffmpegRoot = Join-Path $ffmpegExtract $ffmpegName
-Get-ChildItem -LiteralPath (Join-Path $ffmpegRoot 'bin') -File |
-    Where-Object { $_.Extension -eq '.dll' -or $_.Name -in @('ffmpeg.exe', 'ffprobe.exe') } |
-    Copy-Item -Destination $ffmpegStage
-Copy-Item -LiteralPath (Join-Path $ffmpegRoot 'LICENSE.txt') -Destination $ffmpegStage
-@'
-Thod3D invokes FFmpeg and FFprobe as separate tools. This shared LGPL build can be replaced separately.
-FFmpeg source: https://github.com/FFmpeg/FFmpeg/archive/a8029b6528fecbcb5d99b331cfc76e6467b9bc77.tar.gz
-Build scripts and patches: https://github.com/BtbN/FFmpeg-Builds/tree/autobuild-2026-11-27-12-42
-Binary build archive: https://github.com/BtbN/FFmpeg-Builds/releases/tag/autobuild-2026-11-27-12-42
-'@ | Set-Content -Encoding UTF8 -LiteralPath (Join-Path $ffmpegStage 'SOURCE.txt')
-foreach ($name in @('ffmpeg.exe', 'ffprobe.exe')) {
-    & (Join-Path $ffmpegStage $name) -version | Out-Null
-    if ($LASTEXITCODE) { throw "Не запускается $name из пакета" }
-}
 # MinGW builds Manifold with libstdc++ and libgcc. Copy only the runtime dependencies
 # of the built executable and their dependencies.
 $gcc = (Get-Command gcc).Source

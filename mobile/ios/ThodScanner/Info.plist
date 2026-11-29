@@ -5,7 +5,7 @@
     <key>CFBundleDisplayName</key>
     <string>ThodScanner</string>
     <key>CFBundleVersion</key>
-    <string>2</string>
+    <string>3</string>
     <key>CFBundleIcons</key>
     <dict>
         <key>CFBundlePrimaryIcon</key>
@@ -25,11 +25,10 @@
     <key>NSCameraUsageDescription</key>
     <string>Камера и LiDAR используются для сканирования объектов.</string>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>Кадры сканирования передаются в Thod3D на вашем компьютере.</string>
-    <key>CFBundleURLTypes</key>
-    <array><dict>
-        <key>CFBundleURLSchemes</key>
-        <array><string>thodscan</string></array>
-    </dict></array>
+    <string>Выбранная модель передаётся в Thod3D на вашем компьютере.</string>
+    <key>UIFileSharingEnabled</key>
+    <true/>
+    <key>LSSupportsOpeningDocumentsInPlace</key>
+    <true/>
 </dict>
 </plist>
