@@ -64,27 +64,58 @@ struct ScanMesh: Sendable {
         }
     }
 
+    func sampled(upTo limit: Int) -> ScanMesh {
+        guard triangles.count > limit else { return self }
+        var sample = ScanMesh()
+        sample.triangles.reserveCapacity(limit)
+        for index in 0..<limit {
+            sample.triangles.append(triangles[index * triangles.count / limit])
+        }
+        return sample
+    }
+
     @MainActor
     func geometry(texture: ScanTexture? = nil) -> SCNGeometry? {
         guard !triangles.isEmpty else { return nil }
-        func vector(_ v: SIMD3<Float>) -> SCNVector3 { SCNVector3(v.x, v.y, v.z) }
-        let vertices = triangles.flatMap { [vector($0.a), vector($0.b), vector($0.c)] }
-        let normals = triangles.flatMap { Array(repeating: vector($0.normal), count: 3) }
-        var sources = [SCNGeometrySource(vertices: vertices), SCNGeometrySource(normals: normals)]
-        if let texture {
-            let uv = triangles.indices.flatMap(texture.coordinates)
-            sources.append(SCNGeometrySource(textureCoordinates: uv.map { CGPoint(x: CGFloat($0.x), y: CGFloat($0.y)) }))
-        } else {
-            let rgb = triangles.flatMap { face in
+        let count = triangles.count * 3
+        let stride = texture == nil ? 40 : 32
+        var data = Data(count: count * stride)
+        data.withUnsafeMutableBytes { raw in
+            let floats = raw.bindMemory(to: Float.self)
+            let width = stride / 4
+            var offset = 0
+            for (index, face) in triangles.enumerated() {
+                let uv = texture?.coordinates(index)
                 let color = face.color ?? ScanTexture.neutral
-                return Array(repeating: [color.x, color.y, color.z, 1], count: 3).flatMap { $0 }
+                for corner in 0..<3 {
+                    let point = corner == 0 ? face.a : corner == 1 ? face.b : face.c
+                    floats[offset] = point.x
+                    floats[offset + 1] = point.y
+                    floats[offset + 2] = point.z
+                    floats[offset + 3] = face.normal.x
+                    floats[offset + 4] = face.normal.y
+                    floats[offset + 5] = face.normal.z
+                    if let uv {
+                        floats[offset + 6] = uv[corner].x
+                        floats[offset + 7] = uv[corner].y
+                    } else {
+                        floats[offset + 6] = color.x
+                        floats[offset + 7] = color.y
+                        floats[offset + 8] = color.z
+                        floats[offset + 9] = 1
+                    }
+                    offset += width
+                }
             }
-            let colors = rgb.withUnsafeBytes { Data($0) }
-            sources.append(SCNGeometrySource(data: colors, semantic: .color, vectorCount: vertices.count,
-                                             usesFloatComponents: true, componentsPerVector: 4,
-                                             bytesPerComponent: 4, dataOffset: 0, dataStride: 16))
         }
-        return Self.geometry(sources: sources, vertexCount: vertices.count, jpeg: texture?.jpeg)
+        func source(_ semantic: SCNGeometrySource.Semantic, _ components: Int, _ offset: Int) -> SCNGeometrySource {
+            SCNGeometrySource(data: data, semantic: semantic, vectorCount: count,
+                              usesFloatComponents: true, componentsPerVector: components,
+                              bytesPerComponent: 4, dataOffset: offset, dataStride: stride)
+        }
+        let finish = texture == nil ? source(.color, 4, 24) : source(.texcoord, 2, 24)
+        return Self.geometry(sources: [source(.vertex, 3, 0), source(.normal, 3, 12), finish],
+                             vertexCount: count, jpeg: texture?.jpeg)
     }
 
     @MainActor

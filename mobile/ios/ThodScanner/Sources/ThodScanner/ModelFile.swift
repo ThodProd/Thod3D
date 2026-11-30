@@ -3,6 +3,7 @@ import SceneKit
 import simd
 
 enum ModelFile {
+    static let transferLimit = 32 * 1024 * 1024
     static let formats = ["glb", "stl", "obj", "ply"]
 
     static func documents() -> URL {
@@ -151,7 +152,7 @@ enum ModelFile {
     static func readPreview(_ url: URL) throws -> PreviewData {
         let error = CocoaError(.fileReadCorruptFile)
         let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-        guard (1...32 * 1024 * 1024).contains(size) else { throw error }
+        guard (1...transferLimit).contains(size) else { throw error }
         let data = try Data(contentsOf: url)
         if url.pathExtension.lowercased() == "stl" {
             guard data.count >= 84 else { throw error }
@@ -182,7 +183,7 @@ enum ModelFile {
               let asset = json["asset"] as? [String: String], asset["generator"] == "ThodScanner",
               let view = json["bufferViews"] as? [[String: Int]], (1...2).contains(view.count),
               let accessor = json["accessors"] as? [[String: Any]],
-              let count = accessor.first?["count"] as? Int, (3...540_000).contains(count), count % 3 == 0,
+              let count = accessor.first?["count"] as? Int, (3...(ScanDetail.maxFaces * 3)).contains(count), count % 3 == 0,
               let stride = view[0]["byteStride"], stride == (view.count == 2 ? 32 : 24) else { throw error }
         let start = binary + 8
         let end = start + count * stride

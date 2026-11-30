@@ -67,12 +67,21 @@ struct ScanTexture: Sendable {
                                   bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
                                   provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
         else { return nil }
-        let compressed = NSMutableData()
-        guard let destination = CGImageDestinationCreateWithData(compressed, UTType.jpeg.identifier as CFString, 1, nil)
-        else { return nil }
-        CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: 0.91] as CFDictionary)
-        guard CGImageDestinationFinalize(destination) else { return nil }
-        jpeg = compressed as Data
+        let textureBudget = ModelFile.transferLimit - mesh.triangles.count * 96 - 64 * 1024
+        var result: Data?
+        for quality in [0.91, 0.76, 0.60] {
+            guard !Task.isCancelled else { return nil }
+            let compressed = NSMutableData()
+            guard let destination = CGImageDestinationCreateWithData(compressed, UTType.jpeg.identifier as CFString, 1, nil)
+            else { return nil }
+            CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
+            if CGImageDestinationFinalize(destination), compressed.length <= textureBudget {
+                result = compressed as Data
+                break
+            }
+        }
+        guard let result else { return nil }
+        jpeg = result
         self.columns = columns
         self.rows = rows
     }

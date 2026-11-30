@@ -53,6 +53,8 @@ struct ContentView: View {
     @Environment(\.scenePhase) private var phase
     @StateObject private var scanner = ScanCapture()
     @State private var width = 0.7
+    @State private var detail = ScanDetail.standard
+    @State private var showWireframe = true
     @State private var library = false
     @State private var send = false
     @State private var naming = false
@@ -118,7 +120,7 @@ struct ContentView: View {
     private var viewfinder: some View {
         ZStack {
             if scanner.scanning {
-                CameraPreview(session: scanner.session)
+                CameraPreview(session: scanner.session, wireframe: scanner.wireframe, showWireframe: showWireframe)
                 RoundedRectangle(cornerRadius: 14)
                     .strokeBorder(.white.opacity(0.78), style: StrokeStyle(lineWidth: 1, dash: [12, 8]))
                     .frame(width: 60, height: 60)
@@ -151,6 +153,22 @@ struct ContentView: View {
                     .background(ScannerStyle.canvas.opacity(0.8), in: Capsule())
                     .padding(10)
                     .allowsHitTesting(false)
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            if scanner.scanning {
+                Button {
+                    showWireframe.toggle()
+                } label: {
+                    Image(systemName: "square.grid.3x3")
+                        .font(.title3)
+                        .foregroundStyle(showWireframe ? ScannerStyle.accent : .white)
+                        .frame(width: 44, height: 44)
+                        .background(ScannerStyle.canvas.opacity(0.84), in: RoundedRectangle(cornerRadius: 12))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(showWireframe ? "Скрыть каркас" : "Показать каркас")
+                .padding(10)
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: 20))
@@ -217,6 +235,13 @@ struct ContentView: View {
                             .font(.subheadline.monospacedDigit()).foregroundStyle(ScannerStyle.accent)
                     }
                     Slider(value: $width, in: 0.3...2.0, step: 0.1).accessibilityLabel("Область захвата")
+                    Picker("Детализация", selection: $detail) {
+                        ForEach(ScanDetail.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .accessibilityHint("Высокая детализация уточняет сетку после остановки")
                 }
                 HStack(spacing: 10) {
                     Button(result ? "Новый скан" : "Начать сканирование") { start(fresh: true) }
@@ -302,6 +327,6 @@ struct ContentView: View {
     }
 
     private func start(fresh: Bool) {
-        Task { await scanner.start(width: Float(width), fresh: fresh) }
+        Task { await scanner.start(width: Float(width), detail: detail, fresh: fresh) }
     }
 }

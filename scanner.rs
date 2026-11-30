@@ -12,6 +12,7 @@ pub struct Scanner {
     ip: Option<Ipv4Addr>,
     session: Option<receive::Session>,
     qr: Option<egui::TextureHandle>,
+    large_qr: bool,
     incoming: Option<receive::Model>,
     camera: Camera,
     status: String,
@@ -28,6 +29,7 @@ impl Scanner {
     fn reset(&mut self) {
         self.session = None;
         self.qr = None;
+        self.large_qr = false;
         self.incoming = None;
         self.status.clear();
     }
@@ -46,6 +48,12 @@ impl Scanner {
             self.camera = Camera::default();
             self.camera.frame(&model.preview, false);
             self.incoming = Some(model);
+            self.large_qr = false;
+        }
+
+        if self.large_qr {
+            self.show_large_qr(ctx);
+            return None;
         }
 
         let mut open = self.open;
@@ -73,16 +81,19 @@ impl Scanner {
         if let (Some(qr), Some(session)) = (&self.qr, &self.session) {
             ui.label("В ThodScanner откройте «Отправить в редактор», выберите файл и наведите камеру на QR-код.");
             ui.weak("iPhone и компьютер должны быть в одной локальной сети.");
-            let size = (qr.size()[0] * 4) as f32;
-            ui.add(egui::Image::new(qr).fit_to_exact_size(egui::Vec2::splat(size)));
-            let cancel = ui
-                .horizontal(|ui| {
+            let display = ui.ctx().screen_rect().size().min_elem();
+            let side = (display - 140.).clamp(100., 420.);
+            ui.vertical_centered(|ui| draw_qr(ui, qr, side));
+            let (large_qr, cancel) = ui
+                .horizontal_wrapped(|ui| {
+                    let large_qr = ui.button("Увеличить QR-код").clicked();
                     if ui.button("Копировать ссылку").clicked() {
                         ui.ctx().copy_text(session.link().to_owned());
                     }
-                    ui.button("Отменить").clicked()
+                    (large_qr, ui.button("Отменить").clicked())
                 })
                 .inner;
+            self.large_qr = large_qr;
             if cancel {
                 self.reset();
             }
@@ -124,6 +135,30 @@ impl Scanner {
         if !self.status.is_empty() {
             ui.label(&self.status);
         }
+    }
+
+    fn show_large_qr(&mut self, ctx: &egui::Context) {
+        let Some(qr) = &self.qr else {
+            self.large_qr = false;
+            return;
+        };
+        let mut open = true;
+        let side = (ctx.screen_rect().size().min_elem() - 100.).clamp(100., 1000.);
+        let close = egui::Window::new("QR-код для ThodScanner")
+            .open(&mut open)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .resizable(false)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    draw_qr(ui, qr, side);
+                    ui.button("Свернуть QR-код").clicked()
+                })
+                .inner
+            })
+            .and_then(|window| window.inner)
+            .unwrap_or(false);
+        self.large_qr = open && !close && !ctx.input(|input| input.key_pressed(egui::Key::Escape));
     }
 
     fn preview(
@@ -175,6 +210,14 @@ impl Scanner {
         .inner
     }
 }
+fn draw_qr(ui: &mut egui::Ui, qr: &egui::TextureHandle, target: f32) {
+    let density = ui.ctx().pixels_per_point();
+    let modules = qr.size()[0] as f32;
+    let pixels_per_module = (target * density / modules).floor().max(1.);
+    let side = modules * pixels_per_module / density;
+    ui.add(egui::Image::new(qr).fit_to_exact_size(egui::Vec2::splat(side)));
+}
+
 fn qr(ctx: &egui::Context, url: &str) -> anyhow::Result<egui::TextureHandle> {
     let qr = qrcode::QrCode::new(url.as_bytes())?;
     let width = qr.width();

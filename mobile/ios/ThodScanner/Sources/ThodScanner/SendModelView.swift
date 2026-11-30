@@ -3,6 +3,7 @@ import AVFoundation
 import SwiftUI
 import UniformTypeIdentifiers
 import Vision
+import VisionKit
 
 struct SendModelView: View {
     @Environment(\.dismiss) private var dismiss
@@ -66,12 +67,15 @@ struct SendModelView: View {
 private struct TransferView: View {
     let file: URL
     @StateObject private var transfer = ModelTransfer()
+    @State private var link = ""
+    @State private var showLink = false
+    @State private var scanTask: Task<Void, Never>?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text(file.lastPathComponent).font(.headline)
             if transfer.cameraActive {
-                CameraPreview(session: transfer.camera)
+                qrCamera
                     .clipShape(RoundedRectangle(cornerRadius: 14))
                     .accessibilityLabel("Камера для QR-кода")
             } else if transfer.sending {
@@ -86,13 +90,101 @@ private struct TransferView: View {
                     Task { await transfer.readCode(file: file) }
                 }.buttonStyle(.borderedProminent)
             }
+            if !transfer.sending && !transfer.finished {
+                DisclosureGroup("Вставить ссылку из редактора", isExpanded: $showLink) {
+                    TextField("Ссылка Thod3D", text: $link)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .textFieldStyle(.roundedBorder)
+                        .submitLabel(.go)
+                        .onSubmit { sendCode(link) }
+                    Button("Отправить по ссылке") { sendCode(link) }
+                        .disabled(link.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                .font(.subheadline)
+            }
             Spacer(minLength: 0)
         }
         .padding()
         .navigationTitle("Передача модели")
         .navigationBarTitleDisplayMode(.inline)
         .task { await transfer.readCode(file: file) }
-        .onDisappear { transfer.camera.pause() }
+        .onDisappear {
+            transfer.stopCamera()
+            scanTask?.cancel()
+        }
+    }
+
+    @ViewBuilder
+    private var qrCamera: some View {
+        if #available(iOS 16, *), transfer.usesNativeScanner {
+            NativeQRScanner(found: sendCode) {
+                transfer.stopCamera()
+                transfer.status = "Камера недоступна. Можно вставить ссылку из редактора."
+            }
+        } else {
+            CameraPreview(session: transfer.camera)
+        }
+    }
+
+    private func sendCode(_ value: String) {
+        guard !transfer.sending, !transfer.finished else { return }
+        guard let destination = TransferLink(value) else {
+            if showLink { transfer.status = "Вставьте ссылку, скопированную из Thod3D." }
+            return
+        }
+        transfer.stopCamera()
+        showLink = false
+        scanTask?.cancel()
+        scanTask = Task { await transfer.send(file, to: destination) }
+    }
+}
+
+@available(iOS 16, *)
+private struct NativeQRScanner: UIViewControllerRepresentable {
+    var found: (String) -> Void
+    var unavailable: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIViewController(context: Context) -> DataScannerViewController {
+        let reader = DataScannerViewController(recognizedDataTypes: [.barcode(symbologies: [.qr])],
+                                               qualityLevel: .accurate, recognizesMultipleItems: true,
+                                               isHighFrameRateTrackingEnabled: false, isPinchToZoomEnabled: true,
+                                               isGuidanceEnabled: true, isHighlightingEnabled: true)
+        reader.delegate = context.coordinator
+        Task { @MainActor in
+            do { try reader.startScanning() } catch { unavailable() }
+        }
+        return reader
+    }
+
+    func updateUIViewController(_ reader: DataScannerViewController, context: Context) {
+        context.coordinator.parent = self
+    }
+
+    static func dismantleUIViewController(_ reader: DataScannerViewController, coordinator: Coordinator) {
+        reader.stopScanning()
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, DataScannerViewControllerDelegate {
+        var parent: NativeQRScanner
+        init(_ parent: NativeQRScanner) { self.parent = parent }
+
+        func dataScanner(_ dataScanner: DataScannerViewController, didAdd addedItems: [RecognizedItem],
+                         allItems: [RecognizedItem]) {
+            for case let .barcode(item) in addedItems {
+                if let value = item.payloadStringValue, TransferLink(value) != nil {
+                    parent.found(value)
+                    return
+                }
+            }
+        }
+
+        func dataScanner(_ dataScanner: DataScannerViewController, becameUnavailableWithError error: DataScannerViewController.ScanningUnavailable) {
+            parent.unavailable()
+        }
     }
 }
 
@@ -104,6 +196,16 @@ private final class ModelTransfer: ObservableObject {
     @Published var finished = false
     @Published var status = "В Thod3D откройте «Принять модель с iPhone»."
 
+    var usesNativeScanner: Bool {
+        if #available(iOS 16, *) { return DataScannerViewController.isSupported && DataScannerViewController.isAvailable }
+        return false
+    }
+
+    func stopCamera() {
+        camera.pause()
+        cameraActive = false
+    }
+
     func readCode(file: URL) async {
         guard !cameraActive, !sending, !finished else { return }
         guard await AVCaptureDevice.requestAccess(for: .video) else {
@@ -111,15 +213,16 @@ private final class ModelTransfer: ObservableObject {
             return
         }
         guard !Task.isCancelled else { return }
-        camera.run(ARWorldTrackingConfiguration(), options: [.resetTracking, .removeExistingAnchors])
         cameraActive = true
-        status = "Наведите камеру на QR-код в Thod3D."
-        defer {
-            camera.pause()
-            cameraActive = false
-        }
+        status = "Наведите камеру на крупный QR-код в Thod3D."
+        if usesNativeScanner { return }
 
-        while !Task.isCancelled {
+        let config = ARWorldTrackingConfiguration()
+        config.isAutoFocusEnabled = true
+        camera.run(config, options: [.resetTracking, .removeExistingAnchors])
+        defer { stopCamera() }
+
+        while !Task.isCancelled && cameraActive {
             if let link = detectLink() {
                 camera.pause()
                 cameraActive = false
@@ -140,7 +243,8 @@ private final class ModelTransfer: ObservableObject {
         return request.results?.lazy.compactMap { $0.payloadStringValue.flatMap(TransferLink.init) }.first
     }
 
-    private func send(_ file: URL, to link: TransferLink) async {
+    func send(_ file: URL, to link: TransferLink) async {
+        guard !sending, !finished, !Task.isCancelled else { return }
         sending = true
         status = "Передаём модель в Thod3D…"
         defer { sending = false }
@@ -149,7 +253,7 @@ private final class ModelTransfer: ObservableObject {
         defer { if access { file.stopAccessingSecurityScopedResource() } }
         do {
             let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-            guard (1...32 * 1024 * 1024).contains(size) else {
+            guard (1...ModelFile.transferLimit).contains(size) else {
                 status = "Выберите непустой файл размером до 32 МиБ."
                 return
             }

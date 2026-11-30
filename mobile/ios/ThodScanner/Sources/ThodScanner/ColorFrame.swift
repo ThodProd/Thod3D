@@ -14,6 +14,7 @@ struct ColorFrame: Sendable {
     private let width: Int
     private let height: Int
     private let pixels: [SIMD3<UInt8>]
+    private let fullRange: Bool
     private let depthWidth: Int
     private let depthHeight: Int
     private let depths: [Float]
@@ -38,20 +39,16 @@ struct ColorFrame: Sendable {
         let chromaStride = CVPixelBufferGetBytesPerRowOfPlane(image, 1)
         let w = min(640, sourceWidth)
         let h = max(1, w * sourceHeight / sourceWidth)
-        var rgb = [SIMD3<UInt8>]()
-        rgb.reserveCapacity(w * h)
-        func byte(_ value: Float) -> UInt8 { UInt8(min(255, max(0, value))) }
+        var ycbcr = [SIMD3<UInt8>]()
+        ycbcr.reserveCapacity(w * h)
         for y in 0..<h {
             let row = y * sourceHeight / h
             for x in 0..<w {
                 let column = x * sourceWidth / w
                 let uv = row / 2 * chromaStride + column / 2 * 2
-                let rawY = Float(luma.load(fromByteOffset: row * lumaStride + column, as: UInt8.self))
-                let y = fullRange ? rawY : (rawY - 16) * (255 / 219)
-                let chromaScale: Float = fullRange ? 1 : 255 / 224
-                let cb = (Float(chroma.load(fromByteOffset: uv, as: UInt8.self)) - 128) * chromaScale
-                let cr = (Float(chroma.load(fromByteOffset: uv + 1, as: UInt8.self)) - 128) * chromaScale
-                rgb.append(SIMD3(byte(y + 1.402 * cr), byte(y - 0.344136 * cb - 0.714136 * cr), byte(y + 1.772 * cb)))
+                ycbcr.append(SIMD3(luma.load(fromByteOffset: row * lumaStride + column, as: UInt8.self),
+                                   chroma.load(fromByteOffset: uv, as: UInt8.self),
+                                   chroma.load(fromByteOffset: uv + 1, as: UInt8.self)))
             }
         }
         let dw = CVPixelBufferGetWidth(depth)
@@ -73,7 +70,8 @@ struct ColorFrame: Sendable {
         principal = SIMD2(camera.intrinsics.columns.2.x, camera.intrinsics.columns.2.y) / size
         width = w
         height = h
-        pixels = rgb
+        pixels = ycbcr
+        self.fullRange = fullRange
         depthWidth = dw
         depthHeight = dh
         depths = values
@@ -94,15 +92,43 @@ struct ColorFrame: Sendable {
         return Projection(uv: uv, depth: z)
     }
 
+    func surfaceOffset(at point: SIMD3<Float>, normal: SIMD3<Float>) -> (offset: Float, weight: Float)? {
+        guard let projection = project(point, checkDepth: false) else { return nil }
+        let ray = point - position
+        let incidence = abs(simd_dot(normal, simd_normalize(ray)))
+        guard incidence >= 0.35, depthWidth >= 2, depthHeight >= 2 else { return nil }
+        let x = max(0, min(Float(depthWidth - 1), projection.uv.x * Float(depthWidth) - 0.5))
+        let y = max(0, min(Float(depthHeight - 1), projection.uv.y * Float(depthHeight) - 0.5))
+        let column = min(Int(x), depthWidth - 2)
+        let row = min(Int(y), depthHeight - 2)
+        let index = row * depthWidth + column
+        let a = depths[index], b = depths[index + 1]
+        let c = depths[index + depthWidth], d = depths[index + depthWidth + 1]
+        guard a.isFinite, b.isFinite, c.isFinite, d.isFinite,
+              min(a, b, c, d) > 0.1,
+              max(a, b, c, d) - min(a, b, c, d) < max(0.025, projection.depth * 0.035) else { return nil }
+        let u = x - Float(column), v = y - Float(row)
+        let depth = (a + (b - a) * u) * (1 - v) + (c + (d - c) * u) * v
+        let offset = (depth - projection.depth) * simd_dot(ray, normal) / projection.depth
+        let weight = incidence * incidence / max(0.1, projection.depth * projection.depth)
+        return (offset, weight)
+    }
+
     func color(at uv: SIMD2<Float>) -> SIMD3<Float> {
         let x = min(width - 1, max(0, Int(uv.x * Float(width))))
         let y = min(height - 1, max(0, Int(uv.y * Float(height))))
-        return SIMD3<Float>(pixels[y * width + x]) / 255
+        let pixel = SIMD3<Float>(pixels[y * width + x])
+        let luma = fullRange ? pixel.x : (pixel.x - 16) * (255 / 219)
+        let scale: Float = fullRange ? 1 : 255 / 224
+        let cb = (pixel.y - 128) * scale
+        let cr = (pixel.z - 128) * scale
+        let rgb = SIMD3(luma + 1.402 * cr, luma - 0.344136 * cb - 0.714136 * cr, luma + 1.772 * cb)
+        return simd_clamp(rgb / 255, SIMD3(repeating: 0), SIMD3(repeating: 1))
     }
 }
 
-struct ScanColors {
-    private struct Sample {
+struct ScanColors: Sendable {
+    private struct Sample: Sendable {
         var color: SIMD3<Float>
         var quality: Float
     }

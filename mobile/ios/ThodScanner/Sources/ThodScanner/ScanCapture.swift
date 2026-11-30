@@ -13,6 +13,12 @@ final class ScanCapture: ObservableObject {
     @Published private(set) var savedFile: URL?
     @Published private(set) var finishing = false
 
+    let wireframe = SCNNode()
+    private let wireMaterial = SCNMaterial()
+    private var rawMesh = ScanMesh()
+    private var liveMesh = ScanMesh()
+    private var detail: ScanDetail = .standard
+
     let liveScene = SCNScene()
     let liveModel = SCNNode()
     private let liveCamera = SCNNode()
@@ -20,7 +26,7 @@ final class ScanCapture: ObservableObject {
     let session = ARSession()
     private var colors = ScanColors()
     private var texture: ScanTexture?
-    private var bake: Task<ScanTexture?, Never>?
+    private var bake: Task<(ScanMesh, ScanTexture?), Never>?
     private var bakeRevision = 0
     private var samples: Task<Void, Never>?
     private var center: SIMD3<Float>?
@@ -28,6 +34,11 @@ final class ScanCapture: ObservableObject {
     private var lastFrame: TimeInterval = -1
 
     init() {
+        wireMaterial.diffuse.contents = UIColor(red: 0.44, green: 0.97, blue: 0.76, alpha: 1)
+        wireMaterial.fillMode = .lines
+        wireMaterial.lightingModel = .constant
+        wireMaterial.transparency = 0.74
+        wireMaterial.writesToDepthBuffer = false
         liveScene.background.contents = UIColor(red: 0.055, green: 0.08, blue: 0.12, alpha: 1)
         liveCamera.camera = SCNCamera()
         liveCamera.camera?.zNear = 0.005
@@ -35,7 +46,7 @@ final class ScanCapture: ObservableObject {
         liveScene.rootNode.addChildNode(liveCamera)
     }
 
-    func start(width: Float, fresh: Bool) async {
+    func start(width: Float, detail: ScanDetail, fresh: Bool) async {
         guard !scanning, !saving else { return }
         guard ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh),
               ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) else {
@@ -51,12 +62,17 @@ final class ScanCapture: ObservableObject {
         bakeRevision += 1
         finishing = false
         texture = nil
+        scene = SCNScene()
         let config = ARWorldTrackingConfiguration()
         config.sceneReconstruction = .mesh
         config.frameSemantics = .sceneDepth
         if fresh {
             center = nil
             mesh = ScanMesh()
+            rawMesh = ScanMesh()
+            liveMesh = ScanMesh()
+            self.detail = detail
+            wireframe.geometry = nil
             colors = ScanColors()
             liveModel.geometry = nil
             radius = width / 2
@@ -64,6 +80,7 @@ final class ScanCapture: ObservableObject {
             liveCamera.look(at: SCNVector3Zero)
             lastFrame = -1
         }
+        mesh = rawMesh
         session.run(config, options: fresh ? [.resetTracking, .removeExistingAnchors, .resetSceneReconstruction] : [])
         savedFile = nil
         scanning = true
@@ -82,7 +99,7 @@ final class ScanCapture: ObservableObject {
         samples = nil
         session.pause()
         scanning = false
-        scene = ScanMesh.preview(mesh.geometry())
+        scene = ScanMesh.preview(liveMesh.geometry())
         guard let center, !mesh.triangles.isEmpty else {
             status = "Сетка пока пуста. Продолжите сканирование."
             return
@@ -92,21 +109,26 @@ final class ScanCapture: ObservableObject {
             status = "Можно повернуть и сохранить модель."
             return
         }
-        status = "Готовим текстуру…"
+        let highDetail = detail == .high
+        status = highDetail ? "Уточняем сетку по LiDAR и готовим текстуру…" : "Готовим текстуру…"
         finishing = true
-        let snapshot = mesh
+        let snapshot = rawMesh
+        let colorCache = colors
         let revision = bakeRevision
         let task = Task.detached(priority: .userInitiated) {
-            ScanTexture(mesh: snapshot, center: center, frames: frames)
+            var colorCache = colorCache
+            var final = highDetail ? snapshot.refined(center: center, frames: frames) : snapshot
+            if Task.isCancelled { return (snapshot, Optional<ScanTexture>.none) }
+            colorCache.paint(&final, at: center, with: nil)
+            return (final, ScanTexture(mesh: final, center: center, frames: frames))
         }
         bake = task
         Task {
-            let result = await task.value
+            let (refined, result) = await task.value
             guard revision == bakeRevision else { return }
+            mesh = refined
             texture = result
-            if let result {
-                scene = ScanMesh.preview(mesh.geometry(texture: result))
-            }
+            scene = ScanMesh.preview(refined.geometry(texture: result))
             finishing = false
             bake = nil
             status = result == nil ? "Для текстуры снимите предмет с других сторон." : "Поверните модель, чтобы рассмотреть текстуру."
@@ -125,16 +147,25 @@ final class ScanCapture: ObservableObject {
             status = "Наведите прицел на предмет с расстояния 30–200 см."
             return
         }
-        var update = ScanMesh(frame: frame, center: center, radius: radius)
+        let update = ScanMesh(frame: frame, center: center, radius: radius)
         guard !update.triangles.isEmpty else {
             status = "Медленно двигайте телефоном, чтобы LiDAR увидел поверхность."
             return
         }
         let colorFrame = ColorFrame(frame)
         if let colorFrame { colors.record(colorFrame) }
-        colors.paint(&update, at: center, with: colorFrame)
+        rawMesh = update
         mesh = update
-        liveModel.geometry = update.geometry()
+        var preview = update.sampled(upTo: 18_000)
+        colors.paint(&preview, at: center, with: colorFrame)
+        liveMesh = preview
+        let geometry = preview.geometry()
+        liveModel.geometry = geometry
+        if let wire = geometry?.copy() as? SCNGeometry {
+            wire.materials = [wireMaterial]
+            wireframe.position = SCNVector3(center.x, center.y, center.z)
+            wireframe.geometry = wire
+        }
         if let colorFrame {
             let eye = colorFrame.position - center
             if simd_length_squared(eye) > 0.01 {
@@ -193,12 +224,18 @@ final class ScanCapture: ObservableObject {
 
 struct CameraPreview: UIViewRepresentable {
     let session: ARSession
+    var wireframe: SCNNode? = nil
+    var showWireframe = true
 
     func makeUIView(context: Context) -> ARSCNView {
         let view = ARSCNView()
         view.session = session
+        view.preferredFramesPerSecond = 30
+        if let wireframe { view.scene.rootNode.addChildNode(wireframe) }
         return view
     }
 
-    func updateUIView(_ view: ARSCNView, context: Context) {}
+    func updateUIView(_ view: ARSCNView, context: Context) {
+        wireframe?.isHidden = !showWireframe
+    }
 }
