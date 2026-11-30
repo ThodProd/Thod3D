@@ -851,7 +851,7 @@ pub fn extrusion(points: &[[f64; 2]], height: f32) -> Result<Mesh> {
     mesh(&CrossSection::from_polygons(&[contour]).extrude(f64::from(height)))
 }
 
-pub fn shells(mesh: &Mesh) -> Vec<Mesh> {
+pub(crate) fn shell_roots(mesh: &Mesh) -> Vec<usize> {
     let mut links = HashMap::new();
     let mut parents: Vec<usize> = (0..mesh.tris.len()).collect();
     fn root(parents: &mut [usize], mut i: usize) -> usize {
@@ -869,10 +869,14 @@ pub fn shells(mesh: &Mesh) -> Vec<Mesh> {
             parents[a] = b;
         }
     }
+    (0..mesh.tris.len()).map(|index| root(&mut parents, index)).collect()
+}
+
+pub fn shells(mesh: &Mesh) -> Vec<Mesh> {
     let mut groups = std::collections::BTreeMap::<_, Mesh>::new();
-    for (i, &tri) in mesh.tris.iter().enumerate() {
+    for (root, &tri) in shell_roots(mesh).into_iter().zip(&mesh.tris) {
         groups
-            .entry(root(&mut parents, i))
+            .entry(root)
             .or_default()
             .tris
             .push(tri);

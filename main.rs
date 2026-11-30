@@ -13,6 +13,7 @@ mod import_dialog;
 mod intersection;
 mod live_edit;
 mod marketplace;
+mod mesh_cleanup;
 mod model;
 mod model_catalog;
 mod motion;
@@ -196,8 +197,9 @@ struct AxisDrag {
 struct RotationDrag {
     id: u32,
     axis: usize,
-    tangent: egui::Vec2,
-    degrees_per_pixel: f32,
+    pivot: egui::Pos2,
+    angle: f32,
+    direction: f32,
     degrees: f32,
 }
 
@@ -249,6 +251,7 @@ struct App {
     moving: Option<(u32, V3)>,
     axis_drag: Option<AxisDrag>,
     rotation_drag: Option<RotationDrag>,
+    cleanup_mesh: Option<mesh_cleanup::Selection>,
     rotation_input: Option<PositionInput>,
     position_input: Option<PositionInput>,
     hole_mode: bool,
@@ -331,6 +334,7 @@ impl App {
             moving: None,
             axis_drag: None,
             rotation_drag: None,
+            cleanup_mesh: None,
             rotation_input: None,
             position_input: None,
             hole_mode: false,
@@ -382,6 +386,7 @@ impl App {
         self.project.selection.first().copied()
     }
     fn replace(&mut self, p: Project) {
+        self.cleanup_mesh = None;
         self.motion = None;
         self.live_edit.invalidate();
         self.extra_faces.clear();
@@ -395,6 +400,7 @@ impl App {
         self.dirty = true;
     }
     fn undo(&mut self) {
+        self.cleanup_mesh = None;
         self.live_edit.invalidate();
         self.extra_faces.clear();
         self.knife = None;
@@ -406,6 +412,7 @@ impl App {
         }
     }
     fn redo(&mut self) {
+        self.cleanup_mesh = None;
         self.live_edit.invalidate();
         self.extra_faces.clear();
         self.knife = None;
@@ -498,6 +505,7 @@ impl App {
         }
     }
     fn clear(&mut self) {
+        self.cleanup_mesh = None;
         self.motion = None;
         self.texture_edit = None;
         self.live_edit.invalidate();
@@ -2827,6 +2835,10 @@ impl App {
         let gizmos = p.gizmos;
         let locked = p.locked;
         ui.label(RichText::new(&p.name).strong().size(17.));
+        if enabled && self.cleanup_mesh.as_ref().is_some_and(|tool| tool.matches(p)) {
+            self.cleanup_panel(ui, palette, id);
+            return;
+        }
         if !p.support_for.is_empty() {
             ui.weak("Опоры печати. После изменения положения модели постройте их заново.");
         }
@@ -2943,6 +2955,51 @@ impl App {
 
             });
         });
+        if enabled && !locked {
+            self.cleanup_panel(ui, palette, id);
+        }
+    }
+    fn cleanup_panel(&mut self, ui: &mut egui::Ui, palette: Theme, id: u32) {
+        let Ok(part) = self.project.part(id) else { return };
+        if let Some(tool) = self.cleanup_mesh.as_mut().filter(|tool| tool.matches(part)) {
+            match tool.panel(ui, palette) {
+                mesh_cleanup::Action::Keep => {}
+                mesh_cleanup::Action::Close => self.cleanup_mesh = None,
+                mesh_cleanup::Action::Remove => self.apply_cleanup(),
+            }
+        } else if ui.button("Очистить сетку…").clicked() {
+            self.cleanup_mesh = Some(mesh_cleanup::Selection::new(part));
+            self.hole_mode = false;
+            self.measure_mode = false;
+            self.face_mode = false;
+            self.move_mode = false;
+            self.knife = None;
+            self.project.face = None;
+            self.rotation_drag = None;
+            self.axis_drag = None;
+            self.moving = None;
+        }
+    }
+
+    fn apply_cleanup(&mut self) {
+        let Some(mut cleanup) = self.cleanup_mesh.take() else { return };
+        if !self.first().and_then(|id| self.project.part(id).ok())
+            .is_some_and(|part| cleanup.matches(part) && self.project.is_visible(part)) {
+            return;
+        }
+        let mut project = self.project.clone();
+        match cleanup.delete(&mut project) {
+            Ok(count) => {
+                let id = cleanup.highlight().0;
+                if let Ok(part) = project.part(id) {
+                    cleanup.rebind(part);
+                }
+                self.replace(project);
+                self.set_status(format!("Удалено граней: {count}"));
+            }
+            Err(error) => self.set_status(format!("{error:#}")),
+        }
+        self.cleanup_mesh = Some(cleanup);
     }
     fn model_manager(&mut self, ui: &mut egui::Ui, ready: Option<&Path>) {
         let data = project_file::data_dir();
@@ -3295,36 +3352,43 @@ impl App {
                     .flatten()
             })
             .unwrap_or(&self.project);
+        let cleaning = enabled && preview.is_none() && self.cleanup_mesh.as_ref().is_some_and(|cleanup| {
+            self.first()
+                .and_then(|id| self.project.part(id).ok())
+                .is_some_and(|part| cleanup.matches(part) && self.project.is_visible(part))
+        });
         let movement = ui.input(|i| i.pointer.delta());
         let modifiers = ui.input(|i| i.modifiers);
         let hand = ui.input(|i| i.key_down(egui::Key::Space));
-        let rings = if enabled && preview.is_none() && !hand && !self.move_mode
+        let rotation_arcs = if enabled && !cleaning && preview.is_none() && !hand && !self.move_mode
             && !self.hole_mode && !self.face_mode && !self.measure_mode && self.knife.is_none()
             && self.axis_drag.is_none() && self.moving.is_none()
         {
             self.first()
                 .and_then(|id| scene.part(id).ok())
                 .filter(|part| self.project.is_visible(part) && !part.locked && !part.gizmos.hide_rotation)
-                .map(|part| (part.id, scene::rotation_rings(&self.camera, rect, part)))
+                .and_then(|part| scene::RotationArcs::for_part(&self.camera, rect, part).map(|arcs| (part.id, arcs)))
         } else { None };
-        let rotation_hit = rings.as_ref().and_then(|(id, rings)| {
-            response.hover_pos().or_else(|| ui.input(|i| i.pointer.interact_pos())
-                .filter(|point| response.contains_pointer() && rect.contains(*point)))
-                .and_then(|point| scene::rotation_hit(rings, point))
-                .map(|(axis, tangent, scale)| (*id, axis, tangent, scale))
+        let rotation_hit = rotation_arcs.as_ref().and_then(|(id, arcs)| {
+            let position = response.hover_pos().or_else(|| ui.input(|i| i.pointer.interact_pos())
+                .filter(|point| response.contains_pointer() && rect.contains(*point)))?;
+            let axis = arcs.hit(position)?;
+            let pivot = arcs.pivot();
+            Some((*id, axis, pivot, scene::rotation_angle(pivot, position)?, arcs.direction(axis)))
         });
         if self.rotation_drag.is_none() && ui.input(|i| i.pointer.primary_pressed()) {
-            if let Some((id, axis, tangent, degrees_per_pixel)) = rotation_hit {
-                self.rotation_drag = Some(RotationDrag { id, axis, tangent, degrees_per_pixel, degrees: 0. });
+            if let Some((id, axis, pivot, angle, direction)) = rotation_hit {
+                self.rotation_drag = Some(RotationDrag { id, axis, pivot, angle, direction, degrees: 0. });
             }
         }
         let mut final_rotation = None;
         if let Some(drag) = &mut self.rotation_drag {
-            if ui.input(|i| i.pointer.primary_down()) {
-                if !ui.input(|i| i.pointer.primary_pressed()) {
-                    drag.degrees = (drag.degrees + movement.dot(drag.tangent) * drag.degrees_per_pixel) % 360.;
-                }
-            } else {
+            let pointer = ui.input(|i| i.pointer.interact_pos());
+            if let Some(angle) = pointer.and_then(|pointer| scene::rotation_angle(drag.pivot, pointer)) {
+                drag.degrees = (drag.degrees + scene::rotation_delta(drag.angle, angle) * drag.direction) % 360.;
+                drag.angle = angle;
+            }
+            if !ui.input(|i| i.pointer.primary_down()) {
                 final_rotation = self.rotation_drag.take();
             }
         }
@@ -3371,12 +3435,13 @@ impl App {
         {
             self.camera.pan(rect, movement);
         } else if response.dragged_by(egui::PointerButton::Primary)
+            && (!cleaning || modifiers.alt)
             && !rotating
             && self.axis_drag.is_none()
             && !cut_interacting
             && !self.cut.dragging()
         {
-            if (self.moving.is_some() || modifiers.shift || self.move_mode) && enabled {
+            if !cleaning && (self.moving.is_some() || modifiers.shift || self.move_mode) && enabled {
                 if self.moving.is_none() {
                     if let Some(id) = self
                         .first()
@@ -3415,6 +3480,7 @@ impl App {
             self.camera.distance = (self.camera.distance * (-sc * 0.002).exp()).clamp(0.1, 1e8);
         }
         let handles = if enabled
+            && !cleaning
             && !hand
             && !self.face_mode
             && !self.hole_mode
@@ -3476,7 +3542,7 @@ impl App {
             .hover_pos()
             .and_then(|point| self.picker.pick(&self.camera, rect, point, scene));
         let mut separate = None;
-        if enabled && !hand {
+        if enabled && !hand && !cleaning {
             if response.secondary_clicked() {
                 self.context_face = hit;
             }
@@ -3540,6 +3606,15 @@ impl App {
             triangles.sort_unstable();
             triangles.dedup();
         }
+        let cleanup_highlight = if cleaning {
+            let overlay = ui.ctx().layer_painter(egui::LayerId::new(
+                egui::Order::Foreground, response.id.with("mesh-cleanup-brush"),
+            )).with_clip_rect(rect);
+            self.cleanup_mesh.as_mut().map(|tool| {
+                tool.viewport(ui, &response, &overlay, &self.camera, &mut self.picker, scene);
+                tool.highlight()
+            })
+        } else { None };
         scene::draw(
             &painter,
             rect,
@@ -3549,19 +3624,12 @@ impl App {
             hit,
             self.moving.map(|(id, v)| (id, snap(id, v))),
             self.renderer.as_ref(),
-            highlighted.map(|(id, _)| (id, triangles.as_slice())),
+            cleanup_highlight.or_else(|| highlighted.map(|(id, _)| (id, triangles.as_slice()))),
         );
-        if let Some((_, rings)) = rings {
-            let active = self.rotation_drag.as_ref().map(|drag| drag.axis)
-                .or(rotation_hit.map(|(_, axis, _, _)| axis));
-            for (axis, ring) in rings.into_iter().enumerate() {
-                let highlighted = active == Some(axis);
-                let color = scene::AXIS_COLORS[axis].gamma_multiply(if highlighted { 1. } else { 0.75 });
-                painter.add(egui::Shape::line(
-                    ring,
-                    egui::Stroke::new(if highlighted { 2.25_f32 } else { 1.25_f32 }, color),
-                ));
-            }
+        if let Some((_, arcs)) = rotation_arcs {
+            let drag = self.rotation_drag.as_ref();
+            let active = drag.map(|drag| drag.axis).or(rotation_hit.map(|(_, axis, ..)| axis));
+            arcs.draw(&painter, palette, active, drag.map(|drag| drag.degrees));
             if let Some(axis) = active {
                 ui.ctx().set_cursor_icon(if rotating {
                     egui::CursorIcon::Grabbing
@@ -3784,6 +3852,7 @@ impl App {
                 self.begin_separation(face);
             }
             if response.clicked()
+                && !cleaning
                 && !hand
                 && hovered_handle.is_none()
                 && rotation_hit.is_none() && !rotating
@@ -4559,6 +4628,8 @@ impl eframe::App for App {
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.motion.is_some() {
             self.motion = None;
+        } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.cleanup_mesh.is_some() {
+            self.cleanup_mesh = None;
         } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.live_edit.invalidate();
             self.knife = None;
@@ -4576,6 +4647,12 @@ impl eframe::App for App {
             self.hole_mode = false;
             self.cut.placement = None;
             self.face_mode = false;
+        }
+        if self.cleanup_mesh.as_ref().is_some_and(|tool| {
+            !self.first().and_then(|id| self.project.part(id).ok())
+                .is_some_and(|part| tool.matches(part) && self.project.is_visible(part))
+        }) {
+            self.cleanup_mesh = None;
         }
         if enabled && !ctx.wants_keyboard_input() {
             if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z)) {
@@ -4595,7 +4672,9 @@ impl eframe::App for App {
                 self.choose_open(ctx);
             }
             if ctx.input(|i| i.key_pressed(egui::Key::Delete)) && self.first().is_some() {
-                if self.hole_mode && self.cut.selected_vertex.is_some() {
+                if self.cleanup_mesh.is_some() {
+                    self.apply_cleanup();
+                } else if self.hole_mode && self.cut.selected_vertex.is_some() {
                     self.cut.remove_vertex();
                 } else if !self.hole_mode && self.knife.is_none() {
                     self.delete_selection();
@@ -4604,7 +4683,7 @@ impl eframe::App for App {
             if ctx.input(|i| i.key_pressed(egui::Key::F)) {
                 self.camera.frame(&self.project, self.first().is_some());
             }
-            if !self.hole_mode && self.knife.is_none() && self.first().is_some() {
+            if self.cleanup_mesh.is_none() && !self.hole_mode && self.knife.is_none() && self.first().is_some() {
                 let pressed = |key| {
                     ctx.input(|i| !i.modifiers.command && !i.modifiers.alt && i.key_pressed(key))
                 };

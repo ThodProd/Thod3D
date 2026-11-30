@@ -370,47 +370,144 @@ pub(crate) const AXIS_COLORS: [Color32; 3] = [
     Color32::from_rgb(70, 120, 215),
 ];
 
-const RING_SEGMENTS: usize = 72;
-
-pub(crate) fn rotation_rings(camera: &Camera, rect: Rect, part: &Part) -> [Vec<Pos2>; 3] {
-    let (lo, hi) = part.mesh.bounds();
-    let center = add(scale(add(lo, hi), 0.5), part.pos);
-    let size = sub(hi, lo);
-    let mm_per_point = glam::Vec3::from(camera.drag(rect, Vec2::new(1., 0.))).length();
-    std::array::from_fn(|axis| {
-        let span = size[(axis + 1) % 3].hypot(size[(axis + 2) % 3]);
-        let radius = (span * 0.48).clamp(mm_per_point * 29., mm_per_point * 96.);
-        (0..=RING_SEGMENTS)
-            .map(|i| {
-                let angle = i as f32 * std::f32::consts::TAU / RING_SEGMENTS as f32;
-                let (sin, cos) = angle.sin_cos();
-                let mut p = center;
-                p[(axis + 1) % 3] += radius * cos;
-                p[(axis + 2) % 3] += radius * sin;
-                camera.project(rect, p).0
-            })
-            .collect()
-    })
+pub(crate) struct RotationArcs {
+    center: Pos2,
+    radius: f32,
+    directions: [f32; 3],
 }
 
-pub(crate) fn rotation_hit(rings: &[Vec<Pos2>; 3], point: Pos2) -> Option<(usize, Vec2, f32)> {
-    let mut best = None;
-    let mut nearest = 7_f32;
-    for (axis, ring) in rings.iter().enumerate() {
-        for segment in ring.windows(2) {
-            let edge = segment[1] - segment[0];
-            let length = edge.length();
-            if length < 0.5 { continue; }
-            let direction = edge / length;
-            let closest = segment[0] + direction * ((point - segment[0]).dot(direction).clamp(0., length));
-            let distance = closest.distance(point);
-            if distance <= nearest {
-                nearest = distance;
-                best = Some((axis, direction, (360. / RING_SEGMENTS as f32 / length).min(5.)));
-            }
+impl RotationArcs {
+    const SECTORS: [f32; 3] = [-148., -32., 90.];
+    const HALF_ARC: f32 = 24.;
+    const AXES: [&'static str; 3] = ["X", "Y", "Z"];
+
+    pub(crate) fn for_part(camera: &Camera, rect: Rect, part: &Part) -> Option<Self> {
+        let (lo, hi) = part.mesh.bounds();
+        let pivot = add(scale(add(lo, hi), 0.5), part.pos);
+        let (projected, depth) = camera.project(rect, pivot);
+        let available = rect.width().min(rect.height());
+        if available < 100. || depth <= 0.01 || !rect.expand(8.).contains(projected) {
+            return None;
+        }
+        let projected_size = glam::Vec3::from(sub(hi, lo)).length() * camera.focal(rect)
+            / if camera.ortho { camera.distance } else { depth };
+        let radius = (projected_size * 0.43 + 18.)
+            .clamp(39., 85.)
+            .min(available * 0.36);
+        let safe = rect.shrink(radius + 12.);
+        let center = egui::pos2(
+            projected.x.clamp(safe.left(), safe.right()),
+            projected.y.clamp(safe.top(), safe.bottom()),
+        );
+        let (_, ray) = camera.ray(rect, projected);
+        let directions = ray.map(|value| if value < -0.10 { -1. } else { 1. });
+        Some(Self {
+            center,
+            radius,
+            directions,
+        })
+    }
+
+    fn point(&self, degrees: f32) -> Pos2 {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        self.center + Vec2::new(cos, sin) * self.radius
+    }
+
+    pub(crate) fn hit(&self, pointer: Pos2) -> Option<usize> {
+        let radial = pointer - self.center;
+        if (radial.length() - self.radius).abs() > 10. {
+            return None;
+        }
+        let angle = radial.y.atan2(radial.x).to_degrees();
+        Self::SECTORS
+            .iter()
+            .position(|middle| rotation_delta(*middle, angle).abs() <= Self::HALF_ARC + 7.)
+    }
+
+    pub(crate) fn pivot(&self) -> Pos2 {
+        self.center
+    }
+
+    pub(crate) fn direction(&self, axis: usize) -> f32 {
+        self.directions[axis]
+    }
+
+    pub(crate) fn draw(
+        &self,
+        painter: &egui::Painter,
+        theme: Theme,
+        active: Option<usize>,
+        degrees: Option<f32>,
+    ) {
+        const COLORS: [Color32; 3] = [
+            Color32::from_rgb(246, 105, 111),
+            Color32::from_rgb(99, 205, 152),
+            Color32::from_rgb(107, 163, 248),
+        ];
+        for (axis, middle) in Self::SECTORS.into_iter().enumerate() {
+            let chosen = active == Some(axis);
+            let color =
+                COLORS[axis].gamma_multiply(if active.is_none() || chosen { 1. } else { 0.64 });
+            let direction = self.directions[axis];
+            let positions = (0..=18)
+                .map(|i| {
+                    self.point(
+                        middle + direction * (-Self::HALF_ARC + i as f32 * Self::HALF_ARC / 9.),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let tip = positions[18];
+            let tangent = (tip - positions[17]).normalized();
+            let normal = Vec2::new(-tangent.y, tangent.x);
+            let head = tip - tangent * 9.;
+            painter.add(egui::Shape::line(
+                positions.clone(),
+                Stroke::new(5.5_f32, theme.scene),
+            ));
+            painter.add(egui::Shape::line(
+                positions,
+                Stroke::new(if chosen { 2.75_f32 } else { 1.7_f32 }, color),
+            ));
+            painter.add(egui::Shape::convex_polygon(
+                vec![tip + tangent * 2., head + normal * 4., head - normal * 4.],
+                color,
+                Stroke::new(1.2_f32, theme.scene),
+            ));
+            let label = self.point(middle);
+            painter.circle_filled(label, 9., if chosen { color } else { theme.panel });
+            painter.circle_stroke(label, 9., Stroke::new(1.2_f32, color));
+            painter.text(
+                label,
+                Align2::CENTER_CENTER,
+                Self::AXES[axis],
+                FontId::proportional(10.),
+                if chosen {
+                    Color32::from_rgb(19, 24, 32)
+                } else {
+                    color
+                },
+            );
+        }
+        if let Some((axis, degrees)) = active.zip(degrees) {
+            let label = painter.layout_no_wrap(
+                format!("{}  {degrees:+.1}°", Self::AXES[axis]),
+                FontId::monospace(12.),
+                theme.text,
+            );
+            let background = Rect::from_center_size(self.center, label.size() + Vec2::new(14., 8.));
+            painter.rect_filled(background, 6., theme.panel);
+            painter.galley(self.center - label.size() / 2., label, theme.text);
         }
     }
-    best
+}
+
+pub(crate) fn rotation_angle(pivot: Pos2, pointer: Pos2) -> Option<f32> {
+    let relative = pointer - pivot;
+    (relative.length_sq() >= 64.).then(|| relative.y.atan2(relative.x).to_degrees())
+}
+
+pub(crate) fn rotation_delta(before: f32, after: f32) -> f32 {
+    (after - before + 180.).rem_euclid(360.) - 180.
 }
 
 /// Число в мм без хвостовых нулей: 12, 0.5, 0.005.
@@ -560,4 +657,25 @@ pub fn view_projection(camera: &Camera, rect: Rect) -> [[f32; 4]; 4] {
         w,
     ];
     std::array::from_fn(|column| std::array::from_fn(|row| rows[row][column]))
+}
+
+#[cfg(test)]
+mod rotation_control_tests {
+    use super::*;
+
+    #[test]
+    fn arrows_have_separate_hit_regions_and_rotation_wraps_at_half_turn() {
+        let arcs = RotationArcs {
+            center: Pos2::new(150., 150.),
+            radius: 60.,
+            directions: [1., -1., 1.],
+        };
+        for (axis, middle) in RotationArcs::SECTORS.into_iter().enumerate() {
+            assert_eq!(arcs.hit(arcs.point(middle)), Some(axis));
+        }
+        assert_eq!(arcs.hit(arcs.point(30.)), None);
+        assert_eq!(arcs.hit(arcs.pivot()), None);
+        assert_eq!(rotation_delta(179., -177.), 4.);
+        assert_eq!(rotation_delta(-177., 179.), -4.);
+    }
 }
