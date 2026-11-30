@@ -27,7 +27,8 @@ struct ColorFrame: Sendable {
         let image = frame.capturedImage
         guard let depth = frame.sceneDepth?.depthMap,
               CVPixelBufferGetPlaneCount(image) == 2,
-              CVPixelBufferGetPixelFormatType(depth) == kCVPixelFormatType_DepthFloat32,
+              [kCVPixelFormatType_DepthFloat32, kCVPixelFormatType_OneComponent32Float]
+                  .contains(CVPixelBufferGetPixelFormatType(depth)),
               CVPixelBufferLockBaseAddress(image, .readOnly) == kCVReturnSuccess else { return nil }
         defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
         guard CVPixelBufferLockBaseAddress(depth, .readOnly) == kCVReturnSuccess else { return nil }
@@ -64,6 +65,7 @@ struct ColorFrame: Sendable {
             values.append(contentsOf: UnsafeBufferPointer(start: line, count: dw))
         }
 
+        // Intrinsics and pixel buffers use native sensor axes. The world pose comes from the same AR frame.
         let transform = camera.transform
         cameraToWorld = transform
         right = SIMD3(transform.columns.0.x, transform.columns.0.y, transform.columns.0.z)
@@ -95,6 +97,12 @@ struct ColorFrame: Sendable {
             guard measured.isFinite, abs(measured - z) <= max(0.035, z * 0.04) else { return nil }
         }
         return Projection(uv: uv, depth: z)
+    }
+
+    func poseDistance(to frame: ColorFrame) -> Float {
+        simd_distance(position, frame.position)
+            + max(0, 1 - simd_dot(direction, frame.direction)) * 0.8
+            + max(0, 1 - simd_dot(right, frame.right)) * 0.12
     }
 
     func sameView(as frame: ColorFrame) -> Bool {
@@ -222,7 +230,7 @@ struct ScanColors: Sendable {
 
     mutating func record(_ frame: ColorFrame, center: SIMD3<Float>, radius: Float) -> Revisit? {
         let nearest = frames.indices.min {
-            distance(frames[$0], frame) < distance(frames[$1], frame)
+            frames[$0].poseDistance(to: frame) < frames[$1].poseDistance(to: frame)
         }
         if let nearest, frames[nearest].sameView(as: frame),
            frames[nearest].combineDepth(with: frame, center: center, radius: radius) {
@@ -233,7 +241,7 @@ struct ScanColors: Sendable {
             if recent.count > 3 { recent.removeFirst() }
             return Revisit(count: visits[nearest])
         }
-        if let nearest, distance(frames[nearest], frame) < 0.05, visits[nearest] == 1 {
+        if let nearest, frames[nearest].poseDistance(to: frame) < 0.05, visits[nearest] == 1 {
             frames[nearest] = frame
         } else if frames.count < 32 {
             frames.append(frame)
@@ -241,11 +249,11 @@ struct ScanColors: Sendable {
         } else if let nearest {
             // Replace a redundant view while preserving repeat observations where possible.
             let redundant = frames.indices.map { index in
-                frames.indices.filter { $0 != index }.map { distance(frames[index], frames[$0]) }.min() ?? 0
+                frames.indices.filter { $0 != index }.map { frames[index].poseDistance(to: frames[$0]) }.min() ?? 0
             }
             if let index = redundant.indices.min(by: {
                 redundancy(redundant[$0], visits[$0]) < redundancy(redundant[$1], visits[$1])
-            }), redundancy(redundant[index], visits[index]) < distance(frames[nearest], frame) {
+            }), redundancy(redundant[index], visits[index]) < frames[nearest].poseDistance(to: frame) {
                 exposures.removeAll { $0.station == index }
                 recent.removeAll { $0 == index }
                 frames[index] = frame
@@ -285,9 +293,5 @@ struct ScanColors: Sendable {
             }
             mesh.triangles[index].color = samples[bucket]?.color
         }
-    }
-
-    private func distance(_ a: ColorFrame, _ b: ColorFrame) -> Float {
-        simd_distance(a.position, b.position) + max(0, 1 - simd_dot(a.direction, b.direction)) * 0.8
     }
 }

@@ -1,11 +1,13 @@
 import Darwin
 import simd
 
-struct ScanQuality: Sendable {
+struct ScanQuality: Sendable, Equatable {
     var targetFaces = 350_000
     var edgeMM: Double = 4
     var texturePixels = 4096
     var removeBackground = true
+    var fillToTarget = false
+    var optimizePlanes = false
 
     // Reserve headroom for the live RGB/depth frames, atlas and SceneKit.
     var availableFaces: Int {
@@ -13,6 +15,11 @@ struct ScanQuality: Sendable {
         let estimated = available > 0 ? max(50_000, (available - 176 * 1024 * 1024) / 850) : 180_000
         return min(max(1, targetFaces), estimated)
     }
+}
+
+struct RefinedScan: Sendable {
+    let mesh: ScanMesh
+    let preview: ScanMesh
 }
 
 struct TexturePatch: Sendable {
@@ -63,15 +70,29 @@ extension ScanMesh {
         return updated
     }
 
-    func refined(center: SIMD3<Float>, frames: [ColorFrame], maxFaces: Int, edgeMM: Double) -> ScanMesh {
+    func refined(center: SIMD3<Float>, frames: [ColorFrame], budget: Int, quality: ScanQuality) -> RefinedScan {
         var mesh = self
-        let goal = Float(edgeMM / 1000)
-        // Refine sparse edges first. Stop when the requested spacing is reached.
-        for scale: Float in [8, 4, 2, 1, 1] {
-            if Task.isCancelled || mesh.triangles.count >= maxFaces { break }
-            mesh = mesh.splitLongEdges(minimumLength: goal * scale, center: center, frames: frames, maxFaces: maxFaces)
+        var preview = self
+        let goal = Float(quality.edgeMM / 1000)
+        let measurementStep = max(goal, 0.004)
+        for scale: Float in [4, 2, 1, 1] {
+            if Task.isCancelled || mesh.triangles.count >= budget { break }
+            mesh = mesh.splitLongEdges(minimumLength: measurementStep * scale, center: center, frames: frames,
+                                       maxFaces: budget, keepPlanes: quality.optimizePlanes)
+            if mesh.triangles.count <= 130_000 { preview = mesh }
         }
-        return mesh
+        if quality.fillToTarget || goal < measurementStep {
+            // Below the depth sensor's useful spacing, densification interpolates the measured surface.
+            let minimum: Float = quality.fillToTarget ? 0.00005 : goal
+            while !Task.isCancelled && mesh.triangles.count < budget {
+                let dense = mesh.splitLongEdges(minimumLength: minimum, center: center, frames: [],
+                                               maxFaces: budget, keepPlanes: quality.optimizePlanes)
+                guard dense.triangles.count > mesh.triangles.count else { break }
+                mesh = dense
+                if mesh.triangles.count <= 130_000 { preview = mesh }
+            }
+        }
+        return RefinedScan(mesh: mesh, preview: preview)
     }
 
     private struct Edge: Hashable {
@@ -92,9 +113,11 @@ extension ScanMesh {
         var normals: SIMD3<Float>
         var uses: Int
         let length: Float
+        let firstNormal: SIMD3<Float>
+        var planar: Bool
     }
 
-    private func splitLongEdges(minimumLength: Float, center: SIMD3<Float>, frames: [ColorFrame], maxFaces: Int) -> ScanMesh {
+    private func splitLongEdges(minimumLength: Float, center: SIMD3<Float>, frames: [ColorFrame], maxFaces: Int, keepPlanes: Bool) -> ScanMesh {
         var candidates: [Edge: Candidate] = [:]
         let limit = minimumLength * minimumLength
         for (index, face) in triangles.enumerated() {
@@ -106,10 +129,17 @@ extension ScanMesh {
                 if var candidate = candidates[edge] {
                     candidate.normals += face.normal
                     candidate.uses += 1
+                    candidate.planar = candidate.planar && simd_dot(candidate.firstNormal, face.normal) > 0.999
                     candidates[edge] = candidate
                 } else {
-                    candidates[edge] = Candidate(midpoint: (a + b) / 2, normals: face.normal, uses: 1, length: length)
+                    candidates[edge] = Candidate(midpoint: (a + b) / 2, normals: face.normal, uses: 1, length: length,
+                                                 firstNormal: face.normal, planar: true)
                 }
+            }
+        }
+        if keepPlanes {
+            candidates = candidates.filter { edge in
+                !edge.value.planar || (!frames.isEmpty && edge.value.uses != 2)
             }
         }
         let budget = maxFaces - triangles.count
@@ -185,7 +215,7 @@ extension ScanMesh {
 }
 
 private func vertexKey(_ point: SIMD3<Float>) -> SIMD3<Int32> {
-    SIMD3<Int32>((point * 4000).rounded(.toNearestOrAwayFromZero))
+    SIMD3<Int32>((point * 100_000).rounded(.toNearestOrAwayFromZero))
 }
 
 private func surfaceCorrection(_ frames: [ColorFrame], at point: SIMD3<Float>, normal: SIMD3<Float>, maximum: Float) -> Float? {

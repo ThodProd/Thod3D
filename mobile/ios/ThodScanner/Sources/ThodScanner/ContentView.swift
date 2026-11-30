@@ -57,8 +57,12 @@ struct ContentView: View {
     @AppStorage("scan.edgeMM") private var edgeMM = 4.0
     @AppStorage("scan.texture") private var texturePixels = 4096
     @AppStorage("scan.removeBackground") private var removeBackground = true
+    @AppStorage("scan.fillToTarget") private var fillToTarget = false
+    @AppStorage("scan.optimizePlanes") private var optimizePlanes = false
     @State private var showQuality = false
+    @State private var faceDraft = ""
     @State private var showWireframe = true
+    @State private var largeModel = false
     @State private var library = false
     @State private var send = false
     @State private var naming = false
@@ -110,6 +114,15 @@ struct ContentView: View {
                 Text(scanner.paused ? "На паузе" : result ? "Предпросмотр модели" : "3D-сканирование").font(.caption).foregroundStyle(ScannerStyle.muted)
             }
             Spacer()
+            if result && !scanner.paused {
+                Button(action: openQuality) {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.title3)
+                        .padding(9)
+                }
+                .accessibilityLabel("Качество скана")
+                .disabled(scanner.saving)
+            }
             if scanner.scanning {
                 Label("Захват", systemImage: "circle.fill")
                     .font(.caption2.weight(.semibold))
@@ -125,20 +138,7 @@ struct ContentView: View {
     private var viewfinder: some View {
         ZStack {
             if scanner.scanning {
-                CameraPreview(session: scanner.session, wireframe: scanner.wireframe, showWireframe: showWireframe)
-                RoundedRectangle(cornerRadius: 14)
-                    .strokeBorder(scanner.targetReady ? ScannerStyle.accent : .white,
-                                  style: StrokeStyle(lineWidth: 1.6, dash: [14, 7]))
-                    .frame(width: 62, height: 62)
-                    .shadow(color: .black.opacity(0.92), radius: 2)
-                    .overlay {
-                        Image(systemName: scanner.targetReady ? "checkmark" : "plus")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .shadow(color: .black, radius: 3)
-                    }
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
+                captureViews
             } else if result {
                 ScenePreview(scene: scanner.scene)
             } else {
@@ -156,9 +156,7 @@ struct ContentView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipped()
         .overlay(alignment: .bottomTrailing) {
-            if scanner.scanning {
-                liveCard.padding(10)
-            } else if result {
+            if !scanner.scanning && result {
                 Text("\(scanner.mesh.triangles.count.formatted()) граней")
                     .font(.caption.monospacedDigit())
                     .padding(.horizontal, 10).padding(.vertical, 6)
@@ -166,6 +164,9 @@ struct ContentView: View {
                     .padding(10)
                     .allowsHitTesting(false)
             }
+        }
+        .overlay(alignment: .topLeading) {
+            if scanner.scanning { lidarStatus.padding(10) }
         }
         .overlay(alignment: .topTrailing) {
             if scanner.scanning {
@@ -195,6 +196,25 @@ struct ContentView: View {
         .overlay { RoundedRectangle(cornerRadius: 20).strokeBorder(ScannerStyle.edge) }
     }
 
+    private var lidarStatus: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 5) {
+                Image(systemName: "waveform.path")
+                Text("LiDAR")
+            }
+            .font(.caption2.weight(.bold))
+            .foregroundStyle(ScannerStyle.accent)
+            Text(scanner.status)
+                .font(.caption2)
+                .lineLimit(2)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+        .padding(9)
+        .frame(width: 164, height: 62, alignment: .topLeading)
+        .background(ScannerStyle.canvas.opacity(0.88), in: RoundedRectangle(cornerRadius: 12))
+        .allowsHitTesting(false)
+    }
+
     private func cameraControl(_ symbol: String, active: Bool) -> some View {
         Image(systemName: symbol)
             .font(.title3)
@@ -203,37 +223,110 @@ struct ContentView: View {
             .background(ScannerStyle.canvas.opacity(0.84), in: RoundedRectangle(cornerRadius: 12))
     }
 
-    private var liveCard: some View {
-        VStack(alignment: .leading, spacing: 0) {
+    private var captureViews: some View {
+        GeometryReader { layout in
+            let full = layout.size
+            let small = CGSize(width: min(140, full.width * 0.44), height: min(122, full.height * 0.46))
+            let fullCenter = CGPoint(x: full.width / 2, y: full.height / 2)
+            let smallCenter = CGPoint(x: full.width - small.width / 2 - 10,
+                                      y: full.height - small.height / 2 - 10)
+            ZStack(alignment: .topLeading) {
+                capturePane(cameraPane, isSmall: largeModel, full: full, small: small,
+                            fullCenter: fullCenter, smallCenter: smallCenter,
+                            label: "Камера", accessibility: "Развернуть камеру")
+                capturePane(liveModelPane, isSmall: !largeModel, full: full, small: small,
+                            fullCenter: fullCenter, smallCenter: smallCenter,
+                            label: "3D-модель", accessibility: "Развернуть 3D-модель")
+            }
+            .frame(width: full.width, height: full.height)
+        }
+    }
+
+    private func capturePane<V: View>(_ content: V, isSmall: Bool, full: CGSize, small: CGSize,
+                                      fullCenter: CGPoint, smallCenter: CGPoint,
+                                      label: String, accessibility: String) -> some View {
+        content
+            .frame(width: isSmall ? small.width : full.width, height: isSmall ? small.height : full.height)
+            .clipShape(RoundedRectangle(cornerRadius: isSmall ? 13 : 0))
+            .overlay {
+                if isSmall {
+                    Button {
+                        largeModel.toggle()
+                    } label: {
+                        ZStack(alignment: .bottom) {
+                            Color.clear
+                            HStack(spacing: 6) {
+                                Text(label).lineLimit(1)
+                                Spacer(minLength: 2)
+                                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            }
+                            .font(.caption2.weight(.semibold))
+                            .padding(6)
+                            .background(ScannerStyle.canvas.opacity(0.9))
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(accessibility)
+                    .clipShape(RoundedRectangle(cornerRadius: 13))
+                    .overlay { RoundedRectangle(cornerRadius: 13).strokeBorder(.white.opacity(0.28)).allowsHitTesting(false) }
+                }
+            }
+            .position(isSmall ? smallCenter : fullCenter)
+            .zIndex(isSmall ? 1 : 0)
+    }
+
+    private var cameraPane: some View {
+        CameraPreview(session: scanner.session, wireframe: scanner.wireframe, showWireframe: showWireframe)
+            .overlay {
+                RoundedRectangle(cornerRadius: 14)
+                    .strokeBorder(scanner.targetReady ? ScannerStyle.accent : .white,
+                                  style: StrokeStyle(lineWidth: 1.6, dash: [14, 7]))
+                    .frame(width: largeModel ? 30 : 62, height: largeModel ? 30 : 62)
+                    .shadow(color: .black.opacity(0.92), radius: 2)
+                    .overlay {
+                        Image(systemName: scanner.targetReady ? "checkmark" : "plus")
+                            .font(largeModel ? .caption2 : .subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .shadow(color: .black, radius: 3)
+                    }
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+    }
+
+    private var liveModelPane: some View {
+        ZStack {
+            ScannerStyle.panel
             if scanner.mesh.triangles.isEmpty {
                 Image(systemName: "cube.transparent")
                     .font(.title)
                     .foregroundStyle(ScannerStyle.muted)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScenePreview(scene: scanner.liveScene, interactive: false)
             }
-            Text("Модель в цвете")
-                .font(.caption2.weight(.semibold))
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 6)
         }
-        .frame(width: 128, height: 120)
-        .background(ScannerStyle.panel, in: RoundedRectangle(cornerRadius: 13))
-        .clipShape(RoundedRectangle(cornerRadius: 13))
-        .overlay { RoundedRectangle(cornerRadius: 13).strokeBorder(ScannerStyle.edge) }
+        .overlay(alignment: .bottomLeading) {
+            if largeModel {
+                Text("\(scanner.mesh.triangles.count.formatted()) снято")
+                    .font(.caption.monospacedDigit())
+                    .padding(8)
+                    .background(ScannerStyle.canvas.opacity(0.8), in: Capsule())
+                    .padding(10)
+            }
+        }
         .allowsHitTesting(false)
     }
 
     private var scanPanel: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if scanner.finishing || scanner.saving {
+            if !scanner.scanning && (scanner.finishing || scanner.saving) {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
                     Text(scanner.saving ? "Сохраняем модель…" : scanner.status)
                 }
                 .font(.caption).foregroundStyle(ScannerStyle.muted)
-            } else {
+            } else if !scanner.scanning {
                 Text(scanner.status).font(.caption).foregroundStyle(ScannerStyle.muted)
             }
             if scanner.scanning || scanner.paused {
@@ -277,7 +370,7 @@ struct ContentView: View {
                     }
                     Slider(value: $width, in: 0.08...2.0, step: 0.01).accessibilityLabel("Область захвата")
                     Button {
-                        showQuality = true
+                        openQuality()
                     } label: {
                         Label("Качество скана", systemImage: "slider.horizontal.3")
                             .font(.subheadline.weight(.semibold))
@@ -374,14 +467,17 @@ struct ContentView: View {
                     Menu("Выбрать профиль") {
                         Button("Быстрый") { setQuality(faces: 90_000, spacing: 10, pixels: 1024) }
                         Button("Детальный") { setQuality(faces: 350_000, spacing: 4, pixels: 4096) }
-                        Button("Максимальный") { setQuality(faces: 1_200_000, spacing: 1.5, pixels: 4096) }
+                        Button("Плотный · 2 млн") { setQuality(faces: 2_000_000, spacing: 1.5, pixels: 4096, dense: true) }
                     }
                 }
                 Section("Геометрия") {
                     HStack {
                         Text("Цель по треугольникам")
                         Spacer()
-                        TextField("Количество", value: $targetFaces, format: .number.grouping(.never))
+                        TextField("Количество", text: Binding(get: { faceDraft }, set: {
+                            faceDraft = $0
+                            fillToTarget = true
+                        }))
                             .keyboardType(.numberPad)
                             .multilineTextAlignment(.trailing)
                             .foregroundStyle(ScannerStyle.accent)
@@ -391,8 +487,10 @@ struct ContentView: View {
                         Slider(value: $edgeMM, in: 0.5...20, step: 0.5)
                             .accessibilityLabel("Шаг сетки в миллиметрах")
                     }
-                    Toggle("Убирать фон", isOn: $removeBackground)
-                    Text("Цель задаёт верхнюю границу. Число граней зависит от размера модели, шага и доступной памяти.")
+                    Toggle("Набрать заданную плотность", isOn: $fillToTarget)
+                    Toggle("Объединять плоские участки", isOn: $optimizePlanes)
+                    Toggle("Убирать фон при новом скане", isOn: $removeBackground)
+                    Text("Режим плотности добавляет грани между замерами. Детали зависят от LiDAR. Объединение плоских участков и доступная память могут уменьшить итоговое число граней.")
                         .font(.footnote)
                         .foregroundStyle(ScannerStyle.muted)
                 }
@@ -410,24 +508,43 @@ struct ContentView: View {
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Готово") {
-                        targetFaces = max(1, targetFaces)
+                        if let requestedFaces { targetFaces = requestedFaces }
                         showQuality = false
+                        if result && !scanner.paused { scanner.reprocess(scanQuality) }
                     }
+                    .disabled(requestedFaces == nil)
                 }
             }
         }
         .navigationViewStyle(.stack)
     }
 
-    private func setQuality(faces: Int, spacing: Double, pixels: Int) {
-        targetFaces = faces
+    private var requestedFaces: Int? {
+        let trimmed = faceDraft.filter { !$0.isWhitespace && $0 != "," && $0 != "." }
+        guard let count = Int(trimmed), count > 0 else { return nil }
+        return count
+    }
+
+    private var scanQuality: ScanQuality {
+        ScanQuality(targetFaces: targetFaces, edgeMM: edgeMM, texturePixels: texturePixels,
+                    removeBackground: removeBackground, fillToTarget: fillToTarget, optimizePlanes: optimizePlanes)
+    }
+
+    private func openQuality() {
+        faceDraft = String(targetFaces)
+        showQuality = true
+    }
+
+    private func setQuality(faces: Int, spacing: Double, pixels: Int, dense: Bool = false) {
+        faceDraft = String(faces)
         edgeMM = spacing
         texturePixels = pixels
+        fillToTarget = dense
+        if dense { optimizePlanes = false }
     }
 
     private func start(fresh: Bool) {
-        let quality = ScanQuality(targetFaces: targetFaces, edgeMM: edgeMM,
-                                  texturePixels: texturePixels, removeBackground: removeBackground)
-        Task { await scanner.start(width: Float(width), quality: quality, fresh: fresh) }
+        if fresh { largeModel = false }
+        Task { await scanner.start(width: Float(width), quality: scanQuality, fresh: fresh) }
     }
 }

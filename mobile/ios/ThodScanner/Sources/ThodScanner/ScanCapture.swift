@@ -23,6 +23,7 @@ final class ScanCapture: ObservableObject {
     private let surface = SCNNode()
     private var rawMesh = ScanMesh()
     private var liveMesh = ScanMesh()
+    private var outputPreview = ScanMesh()
     private var quality = ScanQuality()
     private var captureBudget = 350_000
 
@@ -33,7 +34,7 @@ final class ScanCapture: ObservableObject {
     let session = ARSession()
     private var colors = ScanColors()
     private var texture: ScanTexture?
-    private var bake: Task<(ScanMesh, ScanTexture?), Never>?
+    private var bake: Task<(RefinedScan, ScanTexture?), Never>?
     private var bakeRevision = 0
     private var samples: Task<Void, Never>?
     private var center: SIMD3<Float>?
@@ -143,6 +144,7 @@ final class ScanCapture: ObservableObject {
         mesh = ScanMesh()
         rawMesh = ScanMesh()
         liveMesh = ScanMesh()
+        outputPreview = ScanMesh()
         colors = ScanColors()
         wires.geometry = nil
         surface.geometry = nil
@@ -201,20 +203,30 @@ final class ScanCapture: ObservableObject {
         pauseCamera()
         paused = false
         restoreTorch = false
+        buildResult()
+    }
+
+    func reprocess(_ requested: ScanQuality) {
+        guard !scanning, !paused, !saving, !rawMesh.triangles.isEmpty, requested != quality else { return }
+        // The capture crop and background filter were chosen when the scan began.
+        var requested = requested
+        requested.removeBackground = quality.removeBackground
+        quality = requested
+        savedFile = nil
+        stopProcessing()
+        buildResult()
+    }
+
+    private func buildResult() {
         scene = ScanMesh.preview(liveMesh.geometry())
-        guard let center, !mesh.triangles.isEmpty else {
+        guard let center, !rawMesh.triangles.isEmpty else {
             status = "Сетка пока пуста. Продолжите сканирование."
             return
         }
         let frames = colors.frames
-        guard !frames.isEmpty else {
-            status = "Можно повернуть и сохранить модель."
-            return
-        }
         let textureFrames = colors.textureFrames
-        let budget = min(captureBudget, quality.availableFaces)
-        let spacing = quality.edgeMM
-        let pixels = quality.texturePixels
+        let budget = quality.availableFaces
+        let outputQuality = quality
         let memoryLimited = budget < quality.targetFaces
         status = "Уточняем сетку по LiDAR и готовим текстуру…"
         finishing = true
@@ -225,24 +237,31 @@ final class ScanCapture: ObservableObject {
             var colorCache = colorCache
             var base = snapshot.alignedToDepth(center: center, frames: frames, maximum: 0.010)
             colorCache.paint(&base, at: center, with: nil)
-            let final = base.refined(center: center, frames: frames, maxFaces: budget, edgeMM: spacing)
-            if Task.isCancelled { return (snapshot, Optional<ScanTexture>.none) }
-            let texture = ScanTexture(mesh: base, center: center, frames: textureFrames, pixels: pixels)
-            return (final, texture)
+            if outputQuality.optimizePlanes {
+                base = base.mergingPlanarFans().mergingPlanarFans()
+            }
+            let result = base.refined(center: center, frames: frames, budget: budget, quality: outputQuality)
+            if Task.isCancelled { return (result, Optional<ScanTexture>.none) }
+            let texture = ScanTexture(mesh: base, refined: result.mesh, center: center,
+                                      frames: textureFrames, pixels: outputQuality.texturePixels)
+            return (result, texture)
         }
         bake = task
         Task {
             let (refined, result) = await task.value
             guard revision == bakeRevision else { return }
-            mesh = refined
+            mesh = refined.mesh
+            outputPreview = refined.preview
             texture = result
-            scene = ScanMesh.preview(refined.geometry(texture: result))
+            scene = ScanMesh.preview(refined.preview.geometry(texture: result))
             finishing = false
             bake = nil
-            if result == nil {
-                status = "Для текстуры снимите предмет с других сторон."
-            } else if memoryLimited && refined.triangles.count >= budget {
-                status = "Число граней ограничила свободная память iPhone."
+            if memoryLimited && outputQuality.fillToTarget && refined.mesh.triangles.count >= max(1, budget - 2) {
+                status = "iPhone ограничил плотность по доступной памяти."
+            } else if result == nil {
+                status = "Сетка готова. Для текстуры снимите предмет с других сторон."
+            } else if outputQuality.fillToTarget && refined.mesh.triangles.count < budget && outputQuality.optimizePlanes {
+                status = "Плоские участки оставлены с облегчённой сеткой."
             } else {
                 status = "Поверните модель, чтобы рассмотреть текстуру."
             }
@@ -322,7 +341,8 @@ final class ScanCapture: ObservableObject {
     private static func target(_ frame: ARFrame, inset: Float) -> SIMD3<Float>? {
         guard let sample = frame.sceneDepth else { return nil }
         let map = sample.depthMap
-        guard CVPixelBufferGetPixelFormatType(map) == kCVPixelFormatType_DepthFloat32,
+        guard [kCVPixelFormatType_DepthFloat32, kCVPixelFormatType_OneComponent32Float]
+                  .contains(CVPixelBufferGetPixelFormatType(map)),
               CVPixelBufferLockBaseAddress(map, .readOnly) == kCVReturnSuccess else { return nil }
         defer { CVPixelBufferUnlockBaseAddress(map, .readOnly) }
         guard let base = CVPixelBufferGetBaseAddress(map) else { return nil }
@@ -352,9 +372,10 @@ final class ScanCapture: ObservableObject {
         defer { saving = false }
         do {
             let snapshot = mesh
+            let preview = outputPreview
             let texture = texture
             let file = try await Task.detached(priority: .userInitiated) {
-                try ModelFile.save(snapshot, texture: texture, name: name)
+                try ModelFile.save(snapshot, preview: preview, texture: texture, name: name)
             }.value
             savedFile = file
             status = "Модель сохранена в «Мои модели»."

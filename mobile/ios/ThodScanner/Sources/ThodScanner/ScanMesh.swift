@@ -44,7 +44,7 @@ struct ScanMesh: Sendable {
                     address.loadUnaligned(fromByteOffset: 8, as: Float.self), 1
                 )
                 let point = SIMD3(world.x, world.y, world.z) - center
-                return simd_length_squared(point) <= radiusSquared ? point : nil
+                return point.x.isFinite && point.y.isFinite && point.z.isFinite ? point : nil
             }
             let indices = faces.buffer.contents()
             func vertex(_ index: Int) -> SIMD3<Float>? {
@@ -65,13 +65,51 @@ struct ScanMesh: Sendable {
                     }
                 }
                 let first = index * 3
-                if let a = vertex(first), let b = vertex(first + 1), let c = vertex(first + 2),
-                   let face = Face(a, b, c) {
-                    triangles.append(face)
-                    if triangles.count == maxFaces { return }
+                guard let a = vertex(first), let b = vertex(first + 1), let c = vertex(first + 2) else { continue }
+                if max(simd_length_squared(a), simd_length_squared(b), simd_length_squared(c)) <= radiusSquared {
+                    if let face = Face(a, b, c) { triangles.append(face) }
+                } else {
+                    let low = simd_min(a, simd_min(b, c))
+                    let high = simd_max(a, simd_max(b, c))
+                    let nearest = simd_max(low, simd_max(-high, SIMD3<Float>.zero))
+                    guard simd_length_squared(nearest) <= radiusSquared else { continue }
+                    let clipped = Self.clipToVolume([a, b, c], radius: radius)
+                    for corner in 1..<max(1, clipped.count - 1) {
+                        guard triangles.count < maxFaces else { return }
+                        if let face = Face(clipped[0], clipped[corner], clipped[corner + 1]) { triangles.append(face) }
+                    }
                 }
+                if triangles.count >= maxFaces { return }
             }
         }
+    }
+
+    private static let cropNormals: [SIMD3<Float>] = [
+        SIMD3(1, 0, 0), SIMD3(-1, 0, 0), SIMD3(0, 1, 0), SIMD3(0, -1, 0), SIMD3(0, 0, 1), SIMD3(0, 0, -1)
+    ] + [-1.0, 1.0].flatMap { x in
+        [-1.0, 1.0].flatMap { y in
+            [-1.0, 1.0].map { z in simd_normalize(SIMD3(Float(x), Float(y), Float(z))) }
+        }
+    }
+
+    private static func clipToVolume(_ triangle: [SIMD3<Float>], radius: Float) -> [SIMD3<Float>] {
+        var polygon = triangle
+        for normal in cropNormals {
+            guard var previous = polygon.last else { break }
+            var distance = simd_dot(previous, normal) - radius
+            var next: [SIMD3<Float>] = []
+            for point in polygon {
+                let current = simd_dot(point, normal) - radius
+                if (distance <= 0) != (current <= 0) {
+                    next.append(previous + (point - previous) * (distance / (distance - current)))
+                }
+                if current <= 0 { next.append(point) }
+                previous = point
+                distance = current
+            }
+            polygon = next
+        }
+        return polygon
     }
 
     func sampled(upTo limit: Int) -> ScanMesh {
