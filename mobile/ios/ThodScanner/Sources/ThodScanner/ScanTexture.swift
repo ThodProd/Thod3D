@@ -35,7 +35,7 @@ struct ScanTexture: Sendable {
                     let ray = frame.position - location
                     let angle = abs(simd_dot(face.normal, simd_normalize(ray)))
                     guard angle >= 0.17 else { return nil }
-                    let quality = angle * angle / max(sample.depth * sample.depth, 0.04)
+                    let quality = angle * angle * frame.textureQuality(at: sample.uv) / max(sample.depth * sample.depth, 0.04)
                     return (frame, quality)
                 }.sorted { $0.quality > $1.quality }.prefix(3)
 

@@ -6,13 +6,15 @@ import SwiftUI
 @MainActor
 final class ScanCapture: ObservableObject {
     @Published private(set) var scanning = false
+    @Published private(set) var paused = false
+    @Published private(set) var torchOn = false
     @Published private(set) var mesh = ScanMesh()
     @Published private(set) var status = "Нажмите «Начать сканирование»."
     @Published private(set) var scene = SCNScene()
     @Published private(set) var saving = false
     @Published private(set) var savedFile: URL?
     @Published private(set) var finishing = false
-    @Published private(set) var targetLocked = false
+    @Published private(set) var targetReady = false
 
     let wireframe = SCNNode()
     private let wireMaterial = SCNMaterial()
@@ -35,8 +37,10 @@ final class ScanCapture: ObservableObject {
     private var bakeRevision = 0
     private var samples: Task<Void, Never>?
     private var center: SIMD3<Float>?
+    private var targetCandidate: SIMD3<Float>?
     private var radius: Float = 0.35
     private var lastFrame: TimeInterval = -1
+    private var restoreTorch = false
 
     init() {
         wireMaterial.diffuse.contents = UIColor(red: 0.72, green: 1, blue: 0.22, alpha: 1)
@@ -67,34 +71,22 @@ final class ScanCapture: ObservableObject {
             status = "Для 3D-сканирования нужен iPhone или iPad с LiDAR."
             return
         }
+        let revision = bakeRevision
         guard await AVCaptureDevice.requestAccess(for: .video) else {
             status = "Разрешите доступ к камере в настройках iPhone."
             return
         }
-        guard !Task.isCancelled, !scanning else { return }
-        bake?.cancel()
-        bakeRevision += 1
-        finishing = false
-        texture = nil
-        scene = SCNScene()
+        guard !Task.isCancelled, !scanning, revision == bakeRevision else { return }
+        stopProcessing()
         let config = ARWorldTrackingConfiguration()
         config.frameSemantics = .sceneDepth
         if fresh {
-            center = nil
-            mesh = ScanMesh()
-            rawMesh = ScanMesh()
-            liveMesh = ScanMesh()
+            clearScan()
             self.quality = quality
             captureBudget = quality.availableFaces
-            targetLocked = false
-            wires.geometry = nil
-            surface.geometry = nil
-            colors = ScanColors()
-            liveModel.geometry = nil
             radius = width / 2
             liveCamera.position = SCNVector3(radius * 0.95, radius * 0.8, radius * 3.5)
             liveCamera.look(at: SCNVector3Zero)
-            lastFrame = -1
         }
         if self.quality.removeBackground && ARWorldTrackingConfiguration.supportsSceneReconstruction(.meshWithClassification) {
             config.sceneReconstruction = .meshWithClassification
@@ -104,8 +96,9 @@ final class ScanCapture: ObservableObject {
         mesh = rawMesh
         session.run(config, options: fresh ? [.resetTracking, .removeExistingAnchors, .resetSceneReconstruction] : [])
         savedFile = nil
+        paused = false
         scanning = true
-        status = center == nil ? "Наведите прицел на предмет и зафиксируйте его." : "Медленно обходите предмет."
+        status = center == nil ? "Наведите прицел на предмет." : "Медленно обходите предмет."
         samples = Task {
             while !Task.isCancelled {
                 sample()
@@ -114,12 +107,100 @@ final class ScanCapture: ObservableObject {
         }
     }
 
-    func stop() {
-        guard scanning else { return }
+    func cancel() {
+        guard scanning || paused || (savedFile == nil && !mesh.triangles.isEmpty), !saving else { return }
+        pauseCamera()
+        stopProcessing()
+        paused = false
+        clearScan()
+        status = "Сканирование отменено."
+    }
+
+    private func pauseCamera() {
         samples?.cancel()
         samples = nil
+        if torchOn { setTorch(false) }
         session.pause()
+        torchOn = false
         scanning = false
+    }
+
+    private func stopProcessing() {
+        bake?.cancel()
+        bake = nil
+        bakeRevision += 1
+        finishing = false
+        texture = nil
+        scene = SCNScene()
+    }
+
+    private func clearScan() {
+        center = nil
+        targetCandidate = nil
+        targetReady = false
+        restoreTorch = false
+        lastFrame = -1
+        mesh = ScanMesh()
+        rawMesh = ScanMesh()
+        liveMesh = ScanMesh()
+        colors = ScanColors()
+        wires.geometry = nil
+        surface.geometry = nil
+        liveModel.geometry = nil
+    }
+
+    func pause() {
+        guard scanning else { return }
+        restoreTorch = torchOn
+        pauseCamera()
+        paused = true
+        scene = ScanMesh.preview(liveMesh.geometry())
+        status = liveMesh.triangles.isEmpty
+            ? "Сканирование на паузе."
+            : "Сканирование на паузе. Модель можно покрутить."
+    }
+
+    var supportsTorch: Bool { torchDevice()?.hasTorch == true }
+
+    func toggleTorch() {
+        guard scanning else { return }
+        setTorch(!torchOn)
+    }
+
+    private func torchDevice() -> AVCaptureDevice? {
+        if #available(iOS 16, *),
+           let device = ARWorldTrackingConfiguration.configurableCaptureDeviceForPrimaryCamera, device.hasTorch {
+            return device
+        }
+        return AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
+    }
+
+    private func setTorch(_ enabled: Bool) {
+        let mode: AVCaptureDevice.TorchMode = enabled ? .on : .off
+        guard let device = torchDevice(), device.hasTorch,
+              device.isTorchModeSupported(mode), !enabled || device.isTorchAvailable else {
+            if enabled { status = "Фонарик сейчас недоступен." }
+            return
+        }
+        do {
+            try device.lockForConfiguration()
+            defer { device.unlockForConfiguration() }
+            if enabled {
+                try device.setTorchModeOn(level: 0.65)
+            } else {
+                device.torchMode = .off
+            }
+            torchOn = enabled
+        } catch {
+            if enabled { status = "Не удалось включить фонарик." }
+        }
+    }
+
+    func stop() {
+        guard scanning || paused else { return }
+        pauseCamera()
+        paused = false
+        restoreTorch = false
         scene = ScanMesh.preview(liveMesh.geometry())
         guard let center, !mesh.triangles.isEmpty else {
             status = "Сетка пока пуста. Продолжите сканирование."
@@ -130,6 +211,7 @@ final class ScanCapture: ObservableObject {
             status = "Можно повернуть и сохранить модель."
             return
         }
+        let textureFrames = colors.textureFrames
         let budget = min(captureBudget, quality.availableFaces)
         let spacing = quality.edgeMM
         let pixels = quality.texturePixels
@@ -141,11 +223,11 @@ final class ScanCapture: ObservableObject {
         let revision = bakeRevision
         let task = Task.detached(priority: .userInitiated) {
             var colorCache = colorCache
-            var base = snapshot
+            var base = snapshot.alignedToDepth(center: center, frames: frames, maximum: 0.010)
             colorCache.paint(&base, at: center, with: nil)
             let final = base.refined(center: center, frames: frames, maxFaces: budget, edgeMM: spacing)
             if Task.isCancelled { return (snapshot, Optional<ScanTexture>.none) }
-            let texture = ScanTexture(mesh: base, center: center, frames: frames, pixels: pixels)
+            let texture = ScanTexture(mesh: base, center: center, frames: textureFrames, pixels: pixels)
             return (final, texture)
         }
         bake = task
@@ -174,10 +256,11 @@ final class ScanCapture: ObservableObject {
             status = "Восстанавливаем отслеживание. Двигайте телефон медленнее."
             return
         }
-        guard let center else {
-            status = "Наведите прицел на предмет и зафиксируйте его."
-            return
+        if restoreTorch {
+            restoreTorch = false
+            setTorch(true)
         }
+        guard let center = center ?? findTarget(in: frame) else { return }
         let update = ScanMesh(frame: frame, center: center, radius: radius, maxFaces: captureBudget,
                               removeBackground: quality.removeBackground)
         guard !update.triangles.isEmpty else {
@@ -186,10 +269,11 @@ final class ScanCapture: ObservableObject {
         }
         let colorWidth = quality.texturePixels >= 4096 ? 1280 : quality.texturePixels >= 2048 ? 960 : 640
         let colorFrame = ColorFrame(frame, colorWidth: colorWidth)
-        if let colorFrame { colors.record(colorFrame) }
+        let revisit = colorFrame.flatMap { colors.record($0, center: center, radius: radius) }
         rawMesh = update
         mesh = update
         var preview = update.sampled(upTo: 18_000)
+            .alignedToDepth(center: center, frames: colors.previewDepth, maximum: 0.008)
         colors.paint(&preview, at: center, with: colorFrame)
         liveMesh = preview
         let geometry = preview.geometry()
@@ -212,20 +296,27 @@ final class ScanCapture: ObservableObject {
                 liveCamera.look(at: SCNVector3Zero)
             }
         }
-        status = "Медленно обходите предмет."
+        status = revisit.map { "Уточняем этот участок · \($0.count) замеров" }
+            ?? "Медленно обходите предмет. Задержитесь на участках, которые нужно уточнить."
     }
 
-    func lockTarget() {
-        guard scanning, center == nil, let frame = session.currentFrame,
-              case .normal = frame.camera.trackingState,
-              let target = Self.target(frame, inset: radius * 0.32) else {
-            status = "Наведитесь на поверхность предмета с расстояния от 30 см и повторите."
-            return
+    private func findTarget(in frame: ARFrame) -> SIMD3<Float>? {
+        guard let target = Self.target(frame, inset: radius * 0.32) else {
+            targetCandidate = nil
+            status = "Наведите прицел на предмет с расстояния от 30 см."
+            return nil
         }
-        center = target
-        targetLocked = true
-        lastFrame = -1
-        sample()
+        guard let previous = targetCandidate,
+              simd_distance(previous, target) < max(0.020, radius * 0.35) else {
+            targetCandidate = target
+            status = "Определяем область захвата…"
+            return nil
+        }
+        let point = (previous + target) / 2
+        center = point
+        targetCandidate = nil
+        targetReady = true
+        return point
     }
 
     private static func target(_ frame: ARFrame, inset: Float) -> SIMD3<Float>? {

@@ -23,6 +23,46 @@ struct TexturePatch: Sendable {
 }
 
 extension ScanMesh {
+    func alignedToDepth(center: SIMD3<Float>, frames: [ColorFrame], maximum: Float) -> ScanMesh {
+        guard !frames.isEmpty else { return self }
+        var vertices: [SIMD3<Int32>: (point: SIMD3<Float>, normals: SIMD3<Float>, uses: Int)] = [:]
+        for (index, face) in triangles.enumerated() {
+            if index % 1024 == 0 && Task.isCancelled { return self }
+            for point in [face.a, face.b, face.c] {
+                let key = vertexKey(point)
+                var vertex = vertices[key] ?? (point, SIMD3<Float>.zero, 0)
+                vertex.normals += face.normal
+                vertex.uses += 1
+                vertices[key] = vertex
+            }
+        }
+        var moved: [SIMD3<Int32>: SIMD3<Float>] = [:]
+        for (index, entry) in vertices.enumerated() {
+            if index % 1024 == 0 && Task.isCancelled { return self }
+            let (key, vertex) = entry
+            let length = simd_length(vertex.normals)
+            // Leave sharp edges fixed if the incident faces do not agree on a surface direction.
+            guard length > 0.74 * Float(vertex.uses) else { continue }
+            let normal = vertex.normals / length
+            if let offset = surfaceCorrection(frames, at: center + vertex.point, normal: normal, maximum: maximum) {
+                moved[key] = vertex.point + normal * offset
+            }
+        }
+        var updated = self
+        for (index, face) in triangles.enumerated() {
+            if index % 1024 == 0 && Task.isCancelled { return self }
+            let a = moved[vertexKey(face.a)] ?? face.a
+            let b = moved[vertexKey(face.b)] ?? face.b
+            let c = moved[vertexKey(face.c)] ?? face.c
+            if var aligned = Face(a, b, c), simd_dot(aligned.normal, face.normal) > 0.45 {
+                aligned.color = face.color
+                aligned.patch = face.patch
+                updated.triangles[index] = aligned
+            }
+        }
+        return updated
+    }
+
     func refined(center: SIMD3<Float>, frames: [ColorFrame], maxFaces: Int, edgeMM: Double) -> ScanMesh {
         var mesh = self
         let goal = Float(edgeMM / 1000)
@@ -39,9 +79,8 @@ extension ScanMesh {
         let high: SIMD3<Int32>
 
         init(_ a: SIMD3<Float>, _ b: SIMD3<Float>) {
-            func key(_ v: SIMD3<Float>) -> SIMD3<Int32> { SIMD3<Int32>((v * 4000).rounded(.toNearestOrAwayFromZero)) }
-            let a = key(a)
-            let b = key(b)
+            let a = vertexKey(a)
+            let b = vertexKey(b)
             let forward = (a.x, a.y, a.z) < (b.x, b.y, b.z)
             low = forward ? a : b
             high = forward ? b : a
@@ -87,24 +126,9 @@ extension ScanMesh {
             let normalLength = simd_length(candidate.normals)
             if normalLength > 0.25 {
                 let normal = candidate.normals / normalLength
-                var measurements: [(offset: Float, weight: Float)] = []
                 let maximumOffset = min(0.024, sqrt(candidate.length) * 0.33)
-                for frame in frames {
-                    guard let sample = frame.surfaceOffset(at: center + point, normal: normal),
-                          abs(sample.offset) <= maximumOffset * 1.75 else { continue }
-                    measurements.append(sample)
-                }
-                if !measurements.isEmpty {
-                    measurements.sort { $0.offset < $1.offset }
-                    let half = measurements.reduce(Float(0)) { $0 + $1.weight } / 2
-                    var weight: Float = 0
-                    for sample in measurements {
-                        weight += sample.weight
-                        if weight >= half {
-                            point += normal * min(maximumOffset, max(-maximumOffset, sample.offset))
-                            break
-                        }
-                    }
+                if let offset = surfaceCorrection(frames, at: center + point, normal: normal, maximum: maximumOffset) {
+                    point += normal * offset
                 }
             }
             splits[edge] = point
@@ -158,4 +182,28 @@ extension ScanMesh {
         }
         return mesh
     }
+}
+
+private func vertexKey(_ point: SIMD3<Float>) -> SIMD3<Int32> {
+    SIMD3<Int32>((point * 4000).rounded(.toNearestOrAwayFromZero))
+}
+
+private func surfaceCorrection(_ frames: [ColorFrame], at point: SIMD3<Float>, normal: SIMD3<Float>, maximum: Float) -> Float? {
+    var measurements: [(offset: Float, weight: Float)] = []
+    var sum: Float = 0
+    for frame in frames {
+        guard let sample = frame.surfaceOffset(at: point, normal: normal),
+              abs(sample.offset) <= maximum * 1.75 else { continue }
+        measurements.append(sample)
+        sum += sample.weight
+    }
+    measurements.sort { $0.offset < $1.offset }
+    var weight: Float = 0
+    for sample in measurements {
+        weight += sample.weight
+        if weight >= sum / 2 {
+            return min(maximum, max(-maximum, sample.offset))
+        }
+    }
+    return nil
 }

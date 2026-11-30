@@ -9,6 +9,8 @@ struct ColorFrame: Sendable {
     let position: SIMD3<Float>
     let direction: SIMD3<Float>
     private let view: simd_float4x4
+    private let cameraToWorld: simd_float4x4
+    private let right: SIMD3<Float>
     private let focal: SIMD2<Float>
     private let principal: SIMD2<Float>
     private let width: Int
@@ -17,7 +19,8 @@ struct ColorFrame: Sendable {
     private let fullRange: Bool
     private let depthWidth: Int
     private let depthHeight: Int
-    private let depths: [Float]
+    private var depths: [Float]
+    private var depthWeights: [UInt8] = []
 
     init?(_ frame: ARFrame, colorWidth: Int) {
         let camera = frame.camera
@@ -62,6 +65,8 @@ struct ColorFrame: Sendable {
         }
 
         let transform = camera.transform
+        cameraToWorld = transform
+        right = SIMD3(transform.columns.0.x, transform.columns.0.y, transform.columns.0.z)
         position = SIMD3(transform.columns.3.x, transform.columns.3.y, transform.columns.3.z)
         direction = -SIMD3(transform.columns.2.x, transform.columns.2.y, transform.columns.2.z)
         view = transform.inverse
@@ -92,11 +97,50 @@ struct ColorFrame: Sendable {
         return Projection(uv: uv, depth: z)
     }
 
-    func surfaceOffset(at point: SIMD3<Float>, normal: SIMD3<Float>) -> (offset: Float, weight: Float)? {
-        guard let projection = project(point, checkDepth: false) else { return nil }
-        let ray = point - position
-        let incidence = abs(simd_dot(normal, simd_normalize(ray)))
-        guard incidence >= 0.35, depthWidth >= 2, depthHeight >= 2 else { return nil }
+    func sameView(as frame: ColorFrame) -> Bool {
+        simd_distance_squared(position, frame.position) < 0.035 * 0.035
+            && simd_dot(direction, frame.direction) > 0.9976
+            && simd_dot(right, frame.right) > 0.9976
+    }
+
+    mutating func combineDepth(with next: ColorFrame, center: SIMD3<Float>, radius: Float) -> Bool {
+        if depthWeights.isEmpty { depthWeights = Array(repeating: 1, count: depths.count) }
+        let dims = SIMD2(Float(depthWidth), Float(depthHeight))
+        let radiusSquared = radius * radius
+        var merged = 0
+        for y in 0..<depthHeight {
+            for x in 0..<depthWidth {
+                let index = y * depthWidth + x
+                let depth = depths[index]
+                guard depth.isFinite, depth > 0.15, depth < 2.5 else { continue }
+                let uv = (SIMD2(Float(x), Float(y)) + 0.5) / dims
+                let world = worldPoint(uv, depth)
+                guard simd_distance_squared(world, center) <= radiusSquared,
+                      let mapped = next.project(world, checkDepth: false),
+                      let measured = next.stableDepth(at: mapped),
+                      abs(measured - mapped.depth) <= max(0.018, mapped.depth * 0.025) else { continue }
+
+                // Reproject the measured point into the reference camera before averaging depth.
+                let sample = next.worldPoint(mapped.uv, measured)
+                let incoming = simd_dot(sample - position, direction)
+                guard incoming.isFinite, incoming > 0.15 else { continue }
+                let weight = depthWeights[index]
+                depths[index] = depth + (incoming - depth) / Float(weight + 1)
+                depthWeights[index] = min(weight + 1, 12)
+                merged += 1
+            }
+        }
+        return merged >= 8
+    }
+
+    private func worldPoint(_ uv: SIMD2<Float>, _ depth: Float) -> SIMD3<Float> {
+        let xy = (uv - principal) / focal * depth
+        let world = cameraToWorld * SIMD4(xy.x, -xy.y, -depth, 1)
+        return SIMD3(world.x, world.y, world.z)
+    }
+
+    private func stableDepth(at projection: Projection) -> Float? {
+        guard depthWidth >= 2, depthHeight >= 2 else { return nil }
         let x = max(0, min(Float(depthWidth - 1), projection.uv.x * Float(depthWidth) - 0.5))
         let y = max(0, min(Float(depthHeight - 1), projection.uv.y * Float(depthHeight) - 0.5))
         let column = min(Int(x), depthWidth - 2)
@@ -108,10 +152,30 @@ struct ColorFrame: Sendable {
               min(a, b, c, d) > 0.1,
               max(a, b, c, d) - min(a, b, c, d) < max(0.025, projection.depth * 0.035) else { return nil }
         let u = x - Float(column), v = y - Float(row)
-        let depth = (a + (b - a) * u) * (1 - v) + (c + (d - c) * u) * v
+        return (a + (b - a) * u) * (1 - v) + (c + (d - c) * u) * v
+    }
+
+    func surfaceOffset(at point: SIMD3<Float>, normal: SIMD3<Float>) -> (offset: Float, weight: Float)? {
+        guard let projection = project(point, checkDepth: false) else { return nil }
+        let ray = point - position
+        let incidence = abs(simd_dot(normal, simd_normalize(ray)))
+        guard incidence >= 0.35, let depth = stableDepth(at: projection) else { return nil }
         let offset = (depth - projection.depth) * simd_dot(ray, normal) / projection.depth
         let weight = incidence * incidence / max(0.1, projection.depth * projection.depth)
         return (offset, weight)
+    }
+
+    func textureQuality(at uv: SIMD2<Float>) -> Float {
+        let x = min(width - 1, max(0, Int(uv.x * Float(width))))
+        let y = min(height - 1, max(0, Int(uv.y * Float(height))))
+        let luma = Float(pixels[y * width + x].x)
+        let left = Float(pixels[y * width + max(0, x - 2)].x)
+        let right = Float(pixels[y * width + min(width - 1, x + 2)].x)
+        let top = Float(pixels[max(0, y - 2) * width + x].x)
+        let bottom = Float(pixels[min(height - 1, y + 2) * width + x].x)
+        let localDetail = min(1, (abs(left - right) + abs(top - bottom)) / 90)
+        let exposure = min(1, min(luma, 255 - luma) / 24)
+        return (0.88 + localDetail * 0.25) * (0.60 + exposure * 0.40)
     }
 
     func color(at uv: SIMD2<Float>) -> SIMD3<Float> {
@@ -138,27 +202,71 @@ struct ScanColors: Sendable {
         var quality: Float
     }
 
+    struct Revisit {
+        let count: Int
+    }
+
+    private struct Exposure: Sendable {
+        let station: Int
+        let frame: ColorFrame
+    }
+
     private var samples: [SIMD3<Int32>: Sample] = [:]
     private(set) var frames: [ColorFrame] = []
+    private var visits: [Int] = []
+    private var exposures: [Exposure] = []
+    private var recent: [Int] = []
 
-    mutating func record(_ frame: ColorFrame) {
+    var textureFrames: [ColorFrame] { frames + exposures.map(\.frame) }
+    var previewDepth: [ColorFrame] { recent.map { frames[$0] } }
+
+    mutating func record(_ frame: ColorFrame, center: SIMD3<Float>, radius: Float) -> Revisit? {
         let nearest = frames.indices.min {
             distance(frames[$0], frame) < distance(frames[$1], frame)
         }
-        if let nearest, distance(frames[nearest], frame) < 0.12 {
+        if let nearest, frames[nearest].sameView(as: frame),
+           frames[nearest].combineDepth(with: frame, center: center, radius: radius) {
+            visits[nearest] = min(999, visits[nearest] + 1)
+            keepExposure(frame, at: nearest)
+            recent.removeAll { $0 == nearest }
+            recent.append(nearest)
+            if recent.count > 3 { recent.removeFirst() }
+            return Revisit(count: visits[nearest])
+        }
+        if let nearest, distance(frames[nearest], frame) < 0.05, visits[nearest] == 1 {
             frames[nearest] = frame
-        } else if frames.count < 36 {
+        } else if frames.count < 32 {
             frames.append(frame)
+            visits.append(1)
         } else if let nearest {
-            // Prefer replacing a view that is already covered by another keyframe.
+            // Replace a redundant view while preserving repeat observations where possible.
             let redundant = frames.indices.map { index in
                 frames.indices.filter { $0 != index }.map { distance(frames[index], frames[$0]) }.min() ?? 0
             }
-            if let index = redundant.indices.min(by: { redundant[$0] < redundant[$1] }),
-               redundant[index] < distance(frames[nearest], frame) {
+            if let index = redundant.indices.min(by: {
+                redundancy(redundant[$0], visits[$0]) < redundancy(redundant[$1], visits[$1])
+            }), redundancy(redundant[index], visits[index]) < distance(frames[nearest], frame) {
+                exposures.removeAll { $0.station == index }
+                recent.removeAll { $0 == index }
                 frames[index] = frame
+                visits[index] = 1
             }
         }
+        return nil
+    }
+
+    private mutating func keepExposure(_ frame: ColorFrame, at station: Int) {
+        let matches = exposures.indices.filter { exposures[$0].station == station }
+        if matches.count >= 2, let oldest = matches.first {
+            exposures.remove(at: oldest)
+        } else if exposures.count >= 14 {
+            exposures.removeFirst()
+        }
+        exposures.append(Exposure(station: station, frame: frame))
+    }
+
+    private func redundancy(_ distance: Float, _ visits: Int) -> Float {
+        distance * (visits > 1 ? 2 : 1)
     }
 
     mutating func paint(_ mesh: inout ScanMesh, at center: SIMD3<Float>, with frame: ColorFrame?) {
