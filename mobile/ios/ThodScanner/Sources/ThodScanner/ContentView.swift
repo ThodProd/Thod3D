@@ -52,8 +52,12 @@ struct ScenePreview: UIViewRepresentable {
 struct ContentView: View {
     @Environment(\.scenePhase) private var phase
     @StateObject private var scanner = ScanCapture()
-    @State private var width = 0.7
-    @State private var detail = ScanDetail.standard
+    @AppStorage("scan.width") private var width = 0.35
+    @AppStorage("scan.faces") private var targetFaces = 350_000
+    @AppStorage("scan.edgeMM") private var edgeMM = 4.0
+    @AppStorage("scan.texture") private var texturePixels = 4096
+    @AppStorage("scan.removeBackground") private var removeBackground = true
+    @State private var showQuality = false
     @State private var showWireframe = true
     @State private var library = false
     @State private var send = false
@@ -85,6 +89,7 @@ struct ContentView: View {
         .onChange(of: phase) { if $0 == .background { scanner.stop() } }
         .sheet(isPresented: $send) { SendModelView() }
         .sheet(isPresented: $naming) { nameSheet }
+        .sheet(isPresented: $showQuality) { qualitySheet }
         .alert("Начать новый скан?", isPresented: $confirmNew) {
             Button("Начать заново", role: .destructive) { start(fresh: true) }
             Button("Отмена", role: .cancel) {}
@@ -122,9 +127,16 @@ struct ContentView: View {
             if scanner.scanning {
                 CameraPreview(session: scanner.session, wireframe: scanner.wireframe, showWireframe: showWireframe)
                 RoundedRectangle(cornerRadius: 14)
-                    .strokeBorder(.white.opacity(0.78), style: StrokeStyle(lineWidth: 1, dash: [12, 8]))
-                    .frame(width: 60, height: 60)
-                    .overlay { Image(systemName: "plus").font(.subheadline.weight(.semibold)).foregroundStyle(.white) }
+                    .strokeBorder(scanner.targetLocked ? ScannerStyle.accent : .white,
+                                  style: StrokeStyle(lineWidth: 1.6, dash: [14, 7]))
+                    .frame(width: 62, height: 62)
+                    .shadow(color: .black.opacity(0.92), radius: 2)
+                    .overlay {
+                        Image(systemName: scanner.targetLocked ? "lock.fill" : "plus")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .shadow(color: .black, radius: 3)
+                    }
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
             } else if result {
@@ -209,11 +221,22 @@ struct ContentView: View {
                 Text(scanner.status).font(.caption).foregroundStyle(ScannerStyle.muted)
             }
             if scanner.scanning {
-                Button {
-                    scanner.stop()
-                } label: {
-                    Label("Стоп", systemImage: "stop.fill")
-                }.buttonStyle(ScanAction(prominent: true))
+                if scanner.targetLocked {
+                    Button {
+                        scanner.stop()
+                    } label: {
+                        Label("Стоп", systemImage: "stop.fill")
+                    }.buttonStyle(ScanAction(prominent: true))
+                } else {
+                    HStack(spacing: 10) {
+                        Button("Отмена") { scanner.stop() }.buttonStyle(ScanAction())
+                        Button {
+                            scanner.lockTarget()
+                        } label: {
+                            Label("Зафиксировать объект", systemImage: "scope")
+                        }.buttonStyle(ScanAction(prominent: true))
+                    }
+                }
             } else if result && scanner.savedFile == nil {
                 HStack(spacing: 10) {
                     Button("Продолжить") { start(fresh: false) }
@@ -234,14 +257,14 @@ struct ContentView: View {
                         Text("\(Int((width * 100).rounded())) см")
                             .font(.subheadline.monospacedDigit()).foregroundStyle(ScannerStyle.accent)
                     }
-                    Slider(value: $width, in: 0.3...2.0, step: 0.1).accessibilityLabel("Область захвата")
-                    Picker("Детализация", selection: $detail) {
-                        ForEach(ScanDetail.allCases) { mode in
-                            Text(mode.rawValue).tag(mode)
-                        }
+                    Slider(value: $width, in: 0.08...2.0, step: 0.01).accessibilityLabel("Область захвата")
+                    Button {
+                        showQuality = true
+                    } label: {
+                        Label("Качество скана", systemImage: "slider.horizontal.3")
+                            .font(.subheadline.weight(.semibold))
                     }
-                    .pickerStyle(.segmented)
-                    .accessibilityHint("Высокая детализация уточняет сетку после остановки")
+                    .padding(.vertical, 3)
                 }
                 HStack(spacing: 10) {
                     Button(result ? "Новый скан" : "Начать сканирование") { start(fresh: true) }
@@ -326,7 +349,67 @@ struct ContentView: View {
         Task { await scanner.save(name: name) }
     }
 
+    private var qualitySheet: some View {
+        NavigationView {
+            Form {
+                Section("Профиль") {
+                    Menu("Выбрать профиль") {
+                        Button("Быстрый") { setQuality(faces: 90_000, spacing: 10, pixels: 1024) }
+                        Button("Детальный") { setQuality(faces: 350_000, spacing: 4, pixels: 4096) }
+                        Button("Максимальный") { setQuality(faces: 1_200_000, spacing: 1.5, pixels: 4096) }
+                    }
+                }
+                Section("Геометрия") {
+                    HStack {
+                        Text("Цель по треугольникам")
+                        Spacer()
+                        TextField("Количество", value: $targetFaces, format: .number.grouping(.never))
+                            .keyboardType(.numberPad)
+                            .multilineTextAlignment(.trailing)
+                            .foregroundStyle(ScannerStyle.accent)
+                    }
+                    VStack(alignment: .leading) {
+                        Text("Шаг сетки: \(edgeMM.formatted()) мм")
+                        Slider(value: $edgeMM, in: 0.5...20, step: 0.5)
+                            .accessibilityLabel("Шаг сетки в миллиметрах")
+                    }
+                    Toggle("Убирать фон", isOn: $removeBackground)
+                    Text("Цель задаёт верхнюю границу. Число граней зависит от размера модели, шага и доступной памяти.")
+                        .font(.footnote)
+                        .foregroundStyle(ScannerStyle.muted)
+                }
+                Section("Текстура") {
+                    Picker("Разрешение", selection: $texturePixels) {
+                        Text("1K").tag(1024)
+                        Text("2K").tag(2048)
+                        Text("4K").tag(4096)
+                    }
+                    .pickerStyle(.segmented)
+                }
+            }
+            .navigationTitle("Качество скана")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Готово") {
+                        targetFaces = max(1, targetFaces)
+                        showQuality = false
+                    }
+                }
+            }
+        }
+        .navigationViewStyle(.stack)
+    }
+
+    private func setQuality(faces: Int, spacing: Double, pixels: Int) {
+        targetFaces = faces
+        edgeMM = spacing
+        texturePixels = pixels
+    }
+
     private func start(fresh: Bool) {
-        Task { await scanner.start(width: Float(width), detail: detail, fresh: fresh) }
+        let quality = ScanQuality(targetFaces: targetFaces, edgeMM: edgeMM,
+                                  texturePixels: texturePixels, removeBackground: removeBackground)
+        Task { await scanner.start(width: Float(width), quality: quality, fresh: fresh) }
     }
 }

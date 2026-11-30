@@ -12,12 +12,17 @@ final class ScanCapture: ObservableObject {
     @Published private(set) var saving = false
     @Published private(set) var savedFile: URL?
     @Published private(set) var finishing = false
+    @Published private(set) var targetLocked = false
 
     let wireframe = SCNNode()
     private let wireMaterial = SCNMaterial()
+    private let surfaceMaterial = SCNMaterial()
+    private let wires = SCNNode()
+    private let surface = SCNNode()
     private var rawMesh = ScanMesh()
     private var liveMesh = ScanMesh()
-    private var detail: ScanDetail = .standard
+    private var quality = ScanQuality()
+    private var captureBudget = 350_000
 
     let liveScene = SCNScene()
     let liveModel = SCNNode()
@@ -34,11 +39,20 @@ final class ScanCapture: ObservableObject {
     private var lastFrame: TimeInterval = -1
 
     init() {
-        wireMaterial.diffuse.contents = UIColor(red: 0.44, green: 0.97, blue: 0.76, alpha: 1)
+        wireMaterial.diffuse.contents = UIColor(red: 0.72, green: 1, blue: 0.22, alpha: 1)
         wireMaterial.fillMode = .lines
         wireMaterial.lightingModel = .constant
-        wireMaterial.transparency = 0.74
+        wireMaterial.isDoubleSided = true
         wireMaterial.writesToDepthBuffer = false
+        surfaceMaterial.diffuse.contents = UIColor(red: 0.025, green: 0.16, blue: 0.09, alpha: 1)
+        surfaceMaterial.lightingModel = .constant
+        surfaceMaterial.transparency = 0.34
+        surfaceMaterial.isDoubleSided = true
+        surfaceMaterial.writesToDepthBuffer = true
+        surface.renderingOrder = 5
+        wires.renderingOrder = 6
+        wireframe.addChildNode(surface)
+        wireframe.addChildNode(wires)
         liveScene.background.contents = UIColor(red: 0.055, green: 0.08, blue: 0.12, alpha: 1)
         liveCamera.camera = SCNCamera()
         liveCamera.camera?.zNear = 0.005
@@ -46,7 +60,7 @@ final class ScanCapture: ObservableObject {
         liveScene.rootNode.addChildNode(liveCamera)
     }
 
-    func start(width: Float, detail: ScanDetail, fresh: Bool) async {
+    func start(width: Float, quality: ScanQuality, fresh: Bool) async {
         guard !scanning, !saving else { return }
         guard ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh),
               ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) else {
@@ -64,15 +78,17 @@ final class ScanCapture: ObservableObject {
         texture = nil
         scene = SCNScene()
         let config = ARWorldTrackingConfiguration()
-        config.sceneReconstruction = .mesh
         config.frameSemantics = .sceneDepth
         if fresh {
             center = nil
             mesh = ScanMesh()
             rawMesh = ScanMesh()
             liveMesh = ScanMesh()
-            self.detail = detail
-            wireframe.geometry = nil
+            self.quality = quality
+            captureBudget = quality.availableFaces
+            targetLocked = false
+            wires.geometry = nil
+            surface.geometry = nil
             colors = ScanColors()
             liveModel.geometry = nil
             radius = width / 2
@@ -80,11 +96,16 @@ final class ScanCapture: ObservableObject {
             liveCamera.look(at: SCNVector3Zero)
             lastFrame = -1
         }
+        if self.quality.removeBackground && ARWorldTrackingConfiguration.supportsSceneReconstruction(.meshWithClassification) {
+            config.sceneReconstruction = .meshWithClassification
+        } else {
+            config.sceneReconstruction = .mesh
+        }
         mesh = rawMesh
         session.run(config, options: fresh ? [.resetTracking, .removeExistingAnchors, .resetSceneReconstruction] : [])
         savedFile = nil
         scanning = true
-        status = center == nil ? "Наведите прицел на предмет." : "Медленно обходите предмет."
+        status = center == nil ? "Наведите прицел на предмет и зафиксируйте его." : "Медленно обходите предмет."
         samples = Task {
             while !Task.isCancelled {
                 sample()
@@ -109,18 +130,23 @@ final class ScanCapture: ObservableObject {
             status = "Можно повернуть и сохранить модель."
             return
         }
-        let highDetail = detail == .high
-        status = highDetail ? "Уточняем сетку по LiDAR и готовим текстуру…" : "Готовим текстуру…"
+        let budget = min(captureBudget, quality.availableFaces)
+        let spacing = quality.edgeMM
+        let pixels = quality.texturePixels
+        let memoryLimited = budget < quality.targetFaces
+        status = "Уточняем сетку по LiDAR и готовим текстуру…"
         finishing = true
         let snapshot = rawMesh
         let colorCache = colors
         let revision = bakeRevision
         let task = Task.detached(priority: .userInitiated) {
             var colorCache = colorCache
-            var final = highDetail ? snapshot.refined(center: center, frames: frames) : snapshot
+            var base = snapshot
+            colorCache.paint(&base, at: center, with: nil)
+            let final = base.refined(center: center, frames: frames, maxFaces: budget, edgeMM: spacing)
             if Task.isCancelled { return (snapshot, Optional<ScanTexture>.none) }
-            colorCache.paint(&final, at: center, with: nil)
-            return (final, ScanTexture(mesh: final, center: center, frames: frames))
+            let texture = ScanTexture(mesh: base, center: center, frames: frames, pixels: pixels)
+            return (final, texture)
         }
         bake = task
         Task {
@@ -131,7 +157,13 @@ final class ScanCapture: ObservableObject {
             scene = ScanMesh.preview(refined.geometry(texture: result))
             finishing = false
             bake = nil
-            status = result == nil ? "Для текстуры снимите предмет с других сторон." : "Поверните модель, чтобы рассмотреть текстуру."
+            if result == nil {
+                status = "Для текстуры снимите предмет с других сторон."
+            } else if memoryLimited && refined.triangles.count >= budget {
+                status = "Число граней ограничила свободная память iPhone."
+            } else {
+                status = "Поверните модель, чтобы рассмотреть текстуру."
+            }
         }
     }
 
@@ -142,17 +174,18 @@ final class ScanCapture: ObservableObject {
             status = "Восстанавливаем отслеживание. Двигайте телефон медленнее."
             return
         }
-        if center == nil { center = Self.target(frame) }
         guard let center else {
-            status = "Наведите прицел на предмет с расстояния 30–200 см."
+            status = "Наведите прицел на предмет и зафиксируйте его."
             return
         }
-        let update = ScanMesh(frame: frame, center: center, radius: radius)
+        let update = ScanMesh(frame: frame, center: center, radius: radius, maxFaces: captureBudget,
+                              removeBackground: quality.removeBackground)
         guard !update.triangles.isEmpty else {
             status = "Медленно двигайте телефоном, чтобы LiDAR увидел поверхность."
             return
         }
-        let colorFrame = ColorFrame(frame)
+        let colorWidth = quality.texturePixels >= 4096 ? 1280 : quality.texturePixels >= 2048 ? 960 : 640
+        let colorFrame = ColorFrame(frame, colorWidth: colorWidth)
         if let colorFrame { colors.record(colorFrame) }
         rawMesh = update
         mesh = update
@@ -161,10 +194,15 @@ final class ScanCapture: ObservableObject {
         liveMesh = preview
         let geometry = preview.geometry()
         liveModel.geometry = geometry
-        if let wire = geometry?.copy() as? SCNGeometry {
+        if let geometry {
+            let sources = geometry.sources(for: .vertex)
+            let wire = SCNGeometry(sources: sources, elements: geometry.elements)
             wire.materials = [wireMaterial]
+            let fill = SCNGeometry(sources: sources, elements: geometry.elements)
+            fill.materials = [surfaceMaterial]
             wireframe.position = SCNVector3(center.x, center.y, center.z)
-            wireframe.geometry = wire
+            wires.geometry = wire
+            surface.geometry = fill
         }
         if let colorFrame {
             let eye = colorFrame.position - center
@@ -177,7 +215,20 @@ final class ScanCapture: ObservableObject {
         status = "Медленно обходите предмет."
     }
 
-    private static func target(_ frame: ARFrame) -> SIMD3<Float>? {
+    func lockTarget() {
+        guard scanning, center == nil, let frame = session.currentFrame,
+              case .normal = frame.camera.trackingState,
+              let target = Self.target(frame, inset: radius * 0.32) else {
+            status = "Наведитесь на поверхность предмета с расстояния от 30 см и повторите."
+            return
+        }
+        center = target
+        targetLocked = true
+        lastFrame = -1
+        sample()
+    }
+
+    private static func target(_ frame: ARFrame, inset: Float) -> SIMD3<Float>? {
         guard let sample = frame.sceneDepth else { return nil }
         let map = sample.depthMap
         guard CVPixelBufferGetPixelFormatType(map) == kCVPixelFormatType_DepthFloat32,
@@ -198,7 +249,7 @@ final class ScanCapture: ObservableObject {
         let cameraPoint = SIMD4<Float>(
             (Float(frame.camera.imageResolution.width) / 2 - intrinsics.columns.2.x) * distance / intrinsics.columns.0.x,
             -(Float(frame.camera.imageResolution.height) / 2 - intrinsics.columns.2.y) * distance / intrinsics.columns.1.y,
-            -distance - 0.08, 1
+            -distance - inset, 1
         )
         let world = frame.camera.transform * cameraPoint
         return SIMD3(world.x, world.y, world.z)

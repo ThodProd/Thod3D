@@ -1060,3 +1060,24 @@ fn local_model_plans_enclosure_wall_and_hole() -> Result<()> {
     assert_eq!(p.part(2)?.pos, [25., 40., 0.]);
     Ok(())
 }
+
+#[test]
+fn object_gizmo_visibility_roundtrips_and_old_parts_default_to_visible() {
+    let mut project = crate::commands::Project::default();
+    let first = project.add("A", crate::model::Kind::Box { w: 1., d: 1., h: 1. }, [0.; 3]);
+    let second = project.add("B", crate::model::Kind::Box { w: 1., d: 1., h: 1. }, [0.; 3]);
+    project.get(first).unwrap().gizmos.hide_rotation = true;
+    project.get(second).unwrap().gizmos.hide_arrows = true;
+    let json = serde_json::to_string(&project).unwrap();
+    let restored: crate::commands::Project = serde_json::from_str(&json).unwrap();
+    let a = restored.part(first).unwrap().gizmos;
+    let b = restored.part(second).unwrap().gizmos;
+    assert!(a.hide_rotation && !a.hide_arrows);
+    assert!(b.hide_arrows && !b.hide_rotation);
+
+    let mut old = serde_json::to_value(&project).unwrap();
+    old["parts"][0].as_object_mut().unwrap().remove("gizmos");
+    let restored: crate::commands::Project = serde_json::from_value(old).unwrap();
+    let a = restored.part(first).unwrap().gizmos;
+    assert!(!a.hide_rotation && !a.hide_arrows);
+}

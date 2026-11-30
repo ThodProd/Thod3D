@@ -100,4 +100,4 @@ pub(super) fn response(code: u16, kind: &'static str, body: impl Into<Body>) -> 
     response
 }
 
-pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);

@@ -254,13 +254,13 @@ private final class ModelTransfer: ObservableObject {
         do {
             let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
             guard (1...ModelFile.transferLimit).contains(size) else {
-                status = "Выберите непустой файл размером до 32 МиБ."
+                status = "Выберите непустой файл размером до 256 МиБ."
                 return
             }
 
             let config = URLSessionConfiguration.ephemeral
-            config.timeoutIntervalForRequest = 60
-            config.timeoutIntervalForResource = 90
+            config.timeoutIntervalForRequest = 180
+            config.timeoutIntervalForResource = 360
             let session = URLSession(configuration: config, delegate: PinnedServer(link), delegateQueue: nil)
             defer { session.finishTasksAndInvalidate() }
             var request = URLRequest(url: link.url)

@@ -9,6 +9,7 @@ struct ScanMesh: Sendable {
         let c: SIMD3<Float>
         let normal: SIMD3<Float>
         var color: SIMD3<Float>? = nil
+        var patch: TexturePatch? = nil
         var center: SIMD3<Float> { (a + b + c) / 3 }
 
         init?(_ a: SIMD3<Float>, _ b: SIMD3<Float>, _ c: SIMD3<Float>) {
@@ -26,8 +27,8 @@ struct ScanMesh: Sendable {
 
     init() {}
 
-    init(frame: ARFrame, center: SIMD3<Float>, radius: Float) {
-        let maxFaces = 180_000
+    init(frame: ARFrame, center: SIMD3<Float>, radius: Float, maxFaces: Int, removeBackground: Bool) {
+        let radiusSquared = radius * radius
         for case let anchor as ARMeshAnchor in frame.anchors {
             let mesh = anchor.geometry
             let source = mesh.vertices
@@ -43,7 +44,7 @@ struct ScanMesh: Sendable {
                     address.loadUnaligned(fromByteOffset: 8, as: Float.self), 1
                 )
                 let point = SIMD3(world.x, world.y, world.z) - center
-                return abs(point.x) <= radius && abs(point.y) <= radius && abs(point.z) <= radius ? point : nil
+                return simd_length_squared(point) <= radiusSquared ? point : nil
             }
             let indices = faces.buffer.contents()
             func vertex(_ index: Int) -> SIMD3<Float>? {
@@ -53,7 +54,16 @@ struct ScanMesh: Sendable {
                     : Int(indices.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
                 return points.indices.contains(value) ? points[value] : nil
             }
+            let classes = removeBackground ? mesh.classification : nil
             for index in 0..<faces.count {
+                if let classes, index < classes.count {
+                    let offset = classes.offset + index * classes.stride
+                    let code = classes.buffer.contents().load(fromByteOffset: offset, as: UInt8.self)
+                    switch ARMeshClassification(rawValue: Int(code)) {
+                    case .wall?, .floor?, .ceiling?, .table?, .seat?, .window?, .door?: continue
+                    default: break
+                    }
+                }
                 let first = index * 3
                 if let a = vertex(first), let b = vertex(first + 1), let c = vertex(first + 2),
                    let face = Face(a, b, c) {
@@ -85,7 +95,7 @@ struct ScanMesh: Sendable {
             let width = stride / 4
             var offset = 0
             for (index, face) in triangles.enumerated() {
-                let uv = texture?.coordinates(index)
+                let uv = texture?.coordinates(for: face.patch ?? TexturePatch(index: index))
                 let color = face.color ?? ScanTexture.neutral
                 for corner in 0..<3 {
                     let point = corner == 0 ? face.a : corner == 1 ? face.b : face.c

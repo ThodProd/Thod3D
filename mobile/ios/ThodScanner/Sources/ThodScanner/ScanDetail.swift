@@ -1,19 +1,35 @@
+import Darwin
 import simd
 
-enum ScanDetail: String, CaseIterable, Identifiable, Sendable {
-    case standard = "Стандарт"
-    case high = "Высокая"
+struct ScanQuality: Sendable {
+    var targetFaces = 350_000
+    var edgeMM: Double = 4
+    var texturePixels = 4096
+    var removeBackground = true
 
-    static let maxFaces = 230_000
-    var id: Self { self }
+    // Reserve headroom for the live RGB/depth frames, atlas and SceneKit.
+    var availableFaces: Int {
+        let available = Int(os_proc_available_memory())
+        let estimated = available > 0 ? max(50_000, (available - 176 * 1024 * 1024) / 850) : 180_000
+        return min(max(1, targetFaces), estimated)
+    }
+}
+
+struct TexturePatch: Sendable {
+    let index: Int
+    var a: SIMD2<Float> = SIMD2(0, 0)
+    var b: SIMD2<Float> = SIMD2(1, 0)
+    var c: SIMD2<Float> = SIMD2(0, 1)
 }
 
 extension ScanMesh {
-    func refined(center: SIMD3<Float>, frames: [ColorFrame]) -> ScanMesh {
+    func refined(center: SIMD3<Float>, frames: [ColorFrame], maxFaces: Int, edgeMM: Double) -> ScanMesh {
         var mesh = self
-        for minimumLength: Float in [0.014, 0.020] {
-            if Task.isCancelled || mesh.triangles.count >= ScanDetail.maxFaces { break }
-            mesh = mesh.splitLongEdges(minimumLength: minimumLength, center: center, frames: frames)
+        let goal = Float(edgeMM / 1000)
+        // Refine sparse edges first. Stop when the requested spacing is reached.
+        for scale: Float in [8, 4, 2, 1, 1] {
+            if Task.isCancelled || mesh.triangles.count >= maxFaces { break }
+            mesh = mesh.splitLongEdges(minimumLength: goal * scale, center: center, frames: frames, maxFaces: maxFaces)
         }
         return mesh
     }
@@ -39,7 +55,7 @@ extension ScanMesh {
         let length: Float
     }
 
-    private func splitLongEdges(minimumLength: Float, center: SIMD3<Float>, frames: [ColorFrame]) -> ScanMesh {
+    private func splitLongEdges(minimumLength: Float, center: SIMD3<Float>, frames: [ColorFrame], maxFaces: Int) -> ScanMesh {
         var candidates: [Edge: Candidate] = [:]
         let limit = minimumLength * minimumLength
         for (index, face) in triangles.enumerated() {
@@ -57,7 +73,7 @@ extension ScanMesh {
                 }
             }
         }
-        let budget = ScanDetail.maxFaces - triangles.count
+        let budget = maxFaces - triangles.count
         let allFit = candidates.values.reduce(0) { $0 + $1.uses } <= budget
         let edges = allFit ? Array(candidates) : candidates.sorted { $0.value.length > $1.value.length }
         var splits: [Edge: SIMD3<Float>] = [:]
@@ -71,17 +87,24 @@ extension ScanMesh {
             let normalLength = simd_length(candidate.normals)
             if normalLength > 0.25 {
                 let normal = candidate.normals / normalLength
-                var weights: Float = 0
-                var offset: Float = 0
+                var measurements: [(offset: Float, weight: Float)] = []
                 let maximumOffset = min(0.024, sqrt(candidate.length) * 0.33)
                 for frame in frames {
                     guard let sample = frame.surfaceOffset(at: center + point, normal: normal),
                           abs(sample.offset) <= maximumOffset * 1.75 else { continue }
-                    weights += sample.weight
-                    offset += sample.offset * sample.weight
+                    measurements.append(sample)
                 }
-                if weights > 0 {
-                    point += normal * min(maximumOffset, max(-maximumOffset, offset / weights))
+                if !measurements.isEmpty {
+                    measurements.sort { $0.offset < $1.offset }
+                    let half = measurements.reduce(Float(0)) { $0 + $1.weight } / 2
+                    var weight: Float = 0
+                    for sample in measurements {
+                        weight += sample.weight
+                        if weight >= half {
+                            point += normal * min(maximumOffset, max(-maximumOffset, sample.offset))
+                            break
+                        }
+                    }
                 }
             }
             splits[edge] = point
@@ -90,21 +113,27 @@ extension ScanMesh {
         guard !splits.isEmpty else { return self }
 
         var mesh = ScanMesh()
-        mesh.triangles.reserveCapacity(ScanDetail.maxFaces - remaining)
+        mesh.triangles.reserveCapacity(maxFaces - remaining)
         for (index, face) in triangles.enumerated() {
             if index % 1024 == 0 && Task.isCancelled { return self }
-            let a = face.a, b = face.b, c = face.c
-            let ab = splits[Edge(a, b)], bc = splits[Edge(b, c)], ca = splits[Edge(c, a)]
-            func add(_ x: SIMD3<Float>, _ y: SIMD3<Float>, _ z: SIMD3<Float>) {
-                guard var triangle = Face(x, y, z) else { return }
+            typealias Corner = (point: SIMD3<Float>, uv: SIMD2<Float>)
+            let patch = face.patch ?? TexturePatch(index: index)
+            let a: Corner = (face.a, patch.a), b: Corner = (face.b, patch.b), c: Corner = (face.c, patch.c)
+            func midpoint(_ a: Corner, _ b: Corner) -> Corner? {
+                splits[Edge(a.point, b.point)].map { ($0, (a.uv + b.uv) / 2) }
+            }
+            let ab = midpoint(a, b), bc = midpoint(b, c), ca = midpoint(c, a)
+            func add(_ x: Corner, _ y: Corner, _ z: Corner) {
+                guard var triangle = Face(x.point, y.point, z.point) else { return }
                 triangle.color = face.color
+                triangle.patch = TexturePatch(index: patch.index, a: x.uv, b: y.uv, c: z.uv)
                 mesh.triangles.append(triangle)
             }
-            func one(_ a: SIMD3<Float>, _ b: SIMD3<Float>, _ c: SIMD3<Float>, _ ab: SIMD3<Float>) {
+            func one(_ a: Corner, _ b: Corner, _ c: Corner, _ ab: Corner) {
                 add(a, ab, c)
                 add(ab, b, c)
             }
-            func two(_ a: SIMD3<Float>, _ b: SIMD3<Float>, _ c: SIMD3<Float>, _ ab: SIMD3<Float>, _ bc: SIMD3<Float>) {
+            func two(_ a: Corner, _ b: Corner, _ c: Corner, _ ab: Corner, _ bc: Corner) {
                 add(a, ab, c)
                 add(ab, bc, c)
                 add(ab, b, bc)
@@ -121,7 +150,10 @@ extension ScanMesh {
             case let (ab?, nil, nil): one(a, b, c, ab)
             case let (nil, bc?, nil): one(b, c, a, bc)
             case let (nil, nil, ca?): one(c, a, b, ca)
-            case (nil, nil, nil): mesh.triangles.append(face)
+            case (nil, nil, nil):
+                var original = face
+                original.patch = patch
+                mesh.triangles.append(original)
             }
         }
         return mesh

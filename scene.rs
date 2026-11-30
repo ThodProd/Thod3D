@@ -375,10 +375,11 @@ const RING_SEGMENTS: usize = 72;
 pub(crate) fn rotation_rings(camera: &Camera, rect: Rect, part: &Part) -> [Vec<Pos2>; 3] {
     let (lo, hi) = part.mesh.bounds();
     let center = add(scale(add(lo, hi), 0.5), part.pos);
-    let size = glam::Vec3::from(sub(hi, lo)).length();
-    let minimum = glam::Vec3::from(camera.drag(rect, Vec2::new(55., 0.))).length();
-    let radius = (size * 0.59).max(minimum);
+    let size = sub(hi, lo);
+    let mm_per_point = glam::Vec3::from(camera.drag(rect, Vec2::new(1., 0.))).length();
     std::array::from_fn(|axis| {
+        let span = size[(axis + 1) % 3].hypot(size[(axis + 2) % 3]);
+        let radius = (span * 0.48).clamp(mm_per_point * 29., mm_per_point * 96.);
         (0..=RING_SEGMENTS)
             .map(|i| {
                 let angle = i as f32 * std::f32::consts::TAU / RING_SEGMENTS as f32;

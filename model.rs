@@ -396,6 +396,19 @@ pub struct TextureMap {
 
 pub type FaceColors = Vec<[[u8; 3]; 3]>;
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TransformGizmos {
+    pub hide_rotation: bool,
+    pub hide_arrows: bool,
+}
+
+impl TransformGizmos {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Part {
     pub id: u32,
@@ -404,6 +417,8 @@ pub struct Part {
     pub pos: V3,
     pub visible: bool,
     pub locked: bool,
+    #[serde(default, skip_serializing_if = "TransformGizmos::is_default")]
+    pub gizmos: TransformGizmos,
     pub mesh: Arc<Mesh>,
     #[serde(default)]
     pub group: Option<u32>,

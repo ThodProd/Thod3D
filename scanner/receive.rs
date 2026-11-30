@@ -2,18 +2,25 @@ use super::{camera_tls::LocalCertificate, transport};
 use crate::commands::Project;
 use anyhow::{bail, Context, Result};
 use axum::{
-    body::to_bytes, extract::State, http::header, response::Response, routing::post, Router,
+    body::{Body, HttpBody},
+    extract::State,
+    http::header,
+    response::Response,
+    routing::post,
+    Router,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::{
     fs,
+    future::poll_fn,
     net::Ipv4Addr,
-    path::PathBuf,
+    path::{Path, PathBuf},
+    pin::Pin,
     sync::{mpsc, Arc},
 };
-use tokio::sync::Semaphore;
+use tokio::{io::AsyncWriteExt, sync::Semaphore};
 
-const MAX_MODEL: usize = 32 * 1024 * 1024;
+const MAX_MODEL: usize = 256 * 1024 * 1024;
 
 pub(super) struct Model {
     folder: tempfile::TempDir,
@@ -108,19 +115,18 @@ async fn upload(State(inbox): State<Arc<Inbox>>, request: axum::extract::Request
         .and_then(|value| value.parse::<usize>().ok())
         .is_some_and(|length| length > MAX_MODEL)
     {
-        return message(413, "Файл превышает 32 МиБ");
+        return message(413, "Файл превышает 256 МиБ");
     }
-    let bytes = match tokio::time::timeout(
+    let folder = match tokio::time::timeout(
         transport::REQUEST_TIMEOUT,
-        to_bytes(request.into_body(), MAX_MODEL),
+        receive_file(&inbox.folder, &filename, request.into_body()),
     )
     .await
     {
-        Ok(Ok(bytes)) if !bytes.is_empty() => bytes,
-        _ => return message(422, "Файл не получен полностью или превышает 32 МиБ"),
+        Ok(Ok(folder)) => folder,
+        _ => return message(422, "Файл не получен полностью или превышает 256 МиБ"),
     };
-    let folder = inbox.folder.clone();
-    match tokio::task::spawn_blocking(move || preview(&folder, filename, &bytes)).await {
+    match tokio::task::spawn_blocking(move || preview(folder, filename)).await {
         Ok(Ok(model)) => {
             if inbox.send.send(model).is_err() {
                 return message(410, "Редактор закрыл приём моделей");
@@ -180,12 +186,27 @@ fn filename(headers: &axum::http::HeaderMap) -> Result<String> {
     Ok(format!("{prefix}{stem}.{extension}"))
 }
 
-fn preview(folder: &std::path::Path, filename: String, bytes: &[u8]) -> Result<Model> {
+async fn receive_file(folder: &Path, filename: &str, mut body: Body) -> Result<tempfile::TempDir> {
     let folder = tempfile::Builder::new()
         .prefix("model-")
         .tempdir_in(folder)?;
+    let mut output = tokio::fs::File::create(folder.path().join(filename)).await?;
+    let mut size = 0;
+    while let Some(frame) = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
+        let Ok(chunk) = frame?.into_data() else {
+            continue;
+        };
+        size += chunk.len();
+        anyhow::ensure!(size <= MAX_MODEL, "Файл превышает 256 МиБ");
+        output.write_all(&chunk).await?;
+    }
+    anyhow::ensure!(size > 0, "Файл пуст");
+    output.flush().await?;
+    Ok(folder)
+}
+
+fn preview(folder: tempfile::TempDir, filename: String) -> Result<Model> {
     let path = folder.path().join(&filename);
-    fs::write(&path, bytes)?;
     let mut preview = Project::default();
     crate::import::import(&mut preview, &path, 1.)?;
     preview.selection.clear();
@@ -291,7 +312,9 @@ mod tests {
         glb.extend_from_slice(&bin);
         let mut headers = axum::http::HeaderMap::new();
         headers.insert("x-model-name", STANDARD.encode("Модель.glb").parse()?);
-        let model = preview(folder.path(), filename(&headers)?, &glb)?;
+        let name = filename(&headers)?;
+        fs::write(folder.path().join(&name), glb)?;
+        let model = preview(folder, name)?;
         let part = &model.preview.parts[0];
         assert_eq!(part.mesh.tris.len(), 1);
         assert_eq!(

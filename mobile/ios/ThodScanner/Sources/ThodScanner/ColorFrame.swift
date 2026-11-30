@@ -19,7 +19,7 @@ struct ColorFrame: Sendable {
     private let depthHeight: Int
     private let depths: [Float]
 
-    init?(_ frame: ARFrame) {
+    init?(_ frame: ARFrame, colorWidth: Int) {
         let camera = frame.camera
         let image = frame.capturedImage
         guard let depth = frame.sceneDepth?.depthMap,
@@ -37,7 +37,7 @@ struct ColorFrame: Sendable {
         let sourceHeight = CVPixelBufferGetHeightOfPlane(image, 0)
         let lumaStride = CVPixelBufferGetBytesPerRowOfPlane(image, 0)
         let chromaStride = CVPixelBufferGetBytesPerRowOfPlane(image, 1)
-        let w = min(640, sourceWidth)
+        let w = min(colorWidth, sourceWidth)
         let h = max(1, w * sourceHeight / sourceWidth)
         var ycbcr = [SIMD3<UInt8>]()
         ycbcr.reserveCapacity(w * h)
@@ -115,9 +115,14 @@ struct ColorFrame: Sendable {
     }
 
     func color(at uv: SIMD2<Float>) -> SIMD3<Float> {
-        let x = min(width - 1, max(0, Int(uv.x * Float(width))))
-        let y = min(height - 1, max(0, Int(uv.y * Float(height))))
-        let pixel = SIMD3<Float>(pixels[y * width + x])
+        let x = min(Float(width - 1), max(0, uv.x * Float(width) - 0.5))
+        let y = min(Float(height - 1), max(0, uv.y * Float(height) - 0.5))
+        let x0 = Int(x), x1 = min(x0 + 1, width - 1)
+        let y0 = Int(y), y1 = min(y0 + 1, height - 1)
+        let u = x - Float(x0), v = y - Float(y0)
+        let top = SIMD3<Float>(pixels[y0 * width + x0]) * (1 - u) + SIMD3<Float>(pixels[y0 * width + x1]) * u
+        let bottom = SIMD3<Float>(pixels[y1 * width + x0]) * (1 - u) + SIMD3<Float>(pixels[y1 * width + x1]) * u
+        let pixel = top * (1 - v) + bottom * v
         let luma = fullRange ? pixel.x : (pixel.x - 16) * (255 / 219)
         let scale: Float = fullRange ? 1 : 255 / 224
         let cb = (pixel.y - 128) * scale
@@ -142,7 +147,7 @@ struct ScanColors: Sendable {
         }
         if let nearest, distance(frames[nearest], frame) < 0.12 {
             frames[nearest] = frame
-        } else if frames.count < 28 {
+        } else if frames.count < 36 {
             frames.append(frame)
         } else if let nearest {
             // Prefer replacing a view that is already covered by another keyframe.

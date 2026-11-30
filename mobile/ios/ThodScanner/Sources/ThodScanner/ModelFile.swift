@@ -3,7 +3,7 @@ import SceneKit
 import simd
 
 enum ModelFile {
-    static let transferLimit = 32 * 1024 * 1024
+    static let transferLimit = 256 * 1024 * 1024
     static let formats = ["glb", "stl", "obj", "ply"]
 
     static func documents() -> URL {
@@ -62,7 +62,7 @@ enum ModelFile {
         var lo = mesh.triangles[0].a
         var hi = lo
         for (index, face) in mesh.triangles.enumerated() {
-            let uv = texture?.coordinates(index)
+            let uv = texture?.coordinates(for: face.patch ?? TexturePatch(index: index))
             for (corner, point) in [face.a, face.b, face.c].enumerated() {
                 lo = simd_min(lo, point)
                 hi = simd_max(hi, point)
@@ -112,11 +112,13 @@ enum ModelFile {
         var json = try JSONSerialization.data(withJSONObject: gltf, options: .sortedKeys)
         while json.count % 4 != 0 { json.append(0x20) }
         while buffer.count % 4 != 0 { buffer.append(0) }
+        let totalSize = 28 + json.count + buffer.count
+        guard totalSize <= Int(UInt32.max) else { throw CocoaError(.fileWriteUnknown) }
         var file = Data()
-        file.reserveCapacity(28 + json.count + buffer.count)
+        file.reserveCapacity(totalSize)
         file.little(UInt32(0x46546C67))
         file.little(UInt32(2))
-        file.little(UInt32(28 + json.count + buffer.count))
+        file.little(UInt32(totalSize))
         file.little(UInt32(json.count))
         file.little(UInt32(0x4E4F534A))
         file.append(json)
@@ -152,8 +154,8 @@ enum ModelFile {
     static func readPreview(_ url: URL) throws -> PreviewData {
         let error = CocoaError(.fileReadCorruptFile)
         let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-        guard (1...transferLimit).contains(size) else { throw error }
-        let data = try Data(contentsOf: url)
+        guard size > 0, size <= Int(UInt32.max) else { throw error }
+        let data = try Data(contentsOf: url, options: .mappedIfSafe)
         if url.pathExtension.lowercased() == "stl" {
             guard data.count >= 84 else { throw error }
             let count = data.word(80)
@@ -183,7 +185,7 @@ enum ModelFile {
               let asset = json["asset"] as? [String: String], asset["generator"] == "ThodScanner",
               let view = json["bufferViews"] as? [[String: Int]], (1...2).contains(view.count),
               let accessor = json["accessors"] as? [[String: Any]],
-              let count = accessor.first?["count"] as? Int, (3...(ScanDetail.maxFaces * 3)).contains(count), count % 3 == 0,
+              let count = accessor.first?["count"] as? Int, count >= 3, count <= size / 24, count % 3 == 0,
               let stride = view[0]["byteStride"], stride == (view.count == 2 ? 32 : 24) else { throw error }
         let start = binary + 8
         let end = start + count * stride

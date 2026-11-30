@@ -114,6 +114,7 @@ impl Project {
             pos,
             visible: true,
             locked: false,
+            gizmos: Default::default(),
             mesh: Default::default(),
             group: None,
             color: None,

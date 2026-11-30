@@ -2824,6 +2824,7 @@ impl App {
         let bottom = pos[2] + p.mesh.bounds().0[2];
         let body = matches!(p.kind, model::Kind::Body { .. });
         let holes = p.holes.clone();
+        let gizmos = p.gizmos;
         let locked = p.locked;
         ui.label(RichText::new(&p.name).strong().size(17.));
         if !p.support_for.is_empty() {
@@ -2858,6 +2859,25 @@ impl App {
         );
         ui.add_enabled_ui(enabled && !locked, |ui| self.position_fields(ui, id, pos));
         ui.add_enabled_ui(enabled && !locked, |ui| self.rotation_fields(ui, id));
+        let mut rotation = !gizmos.hide_rotation;
+        let mut arrows = !gizmos.hide_arrows;
+        let changed = ui.add_enabled_ui(enabled, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let rotation = ui.checkbox(&mut rotation, "Дуги поворота").changed();
+                let arrows = ui.checkbox(&mut arrows, "Стрелки перемещения").changed();
+                rotation || arrows
+            }).inner
+        }).inner;
+        if changed {
+            let mut project = self.project.clone();
+            if let Ok(part) = project.get(id) {
+                part.gizmos = model::TransformGizmos {
+                    hide_rotation: !rotation,
+                    hide_arrows: !arrows,
+                };
+                self.replace(project);
+            }
+        }
         ui.add_enabled_ui(enabled && !locked, |ui| self.size_fields(ui, id, [w, d, h]));
         if let Some(face) = self.project.face.filter(|face| face.id == id) {
             let [a, b, c] = scene::add(face.point, pos);
@@ -3284,7 +3304,7 @@ impl App {
         {
             self.first()
                 .and_then(|id| scene.part(id).ok())
-                .filter(|part| self.project.is_visible(part) && !part.locked)
+                .filter(|part| self.project.is_visible(part) && !part.locked && !part.gizmos.hide_rotation)
                 .map(|part| (part.id, scene::rotation_rings(&self.camera, rect, part)))
         } else { None };
         let rotation_hit = rings.as_ref().and_then(|(id, rings)| {
@@ -3403,7 +3423,7 @@ impl App {
         {
             self.first()
                 .and_then(|id| scene.part(id).ok())
-                .filter(|p| self.project.is_visible(p) && !p.locked)
+                .filter(|p| self.project.is_visible(p) && !p.locked && !p.gizmos.hide_arrows)
                 .map(|p| {
                     (
                         p.id,
@@ -3535,10 +3555,12 @@ impl App {
             let active = self.rotation_drag.as_ref().map(|drag| drag.axis)
                 .or(rotation_hit.map(|(_, axis, _, _)| axis));
             for (axis, ring) in rings.into_iter().enumerate() {
-                let color = scene::AXIS_COLORS[axis];
-                painter.add(egui::Shape::line(ring, egui::Stroke::new(
-                    if active == Some(axis) { 3.5_f32 } else { 2.0_f32 }, color
-                )));
+                let highlighted = active == Some(axis);
+                let color = scene::AXIS_COLORS[axis].gamma_multiply(if highlighted { 1. } else { 0.75 });
+                painter.add(egui::Shape::line(
+                    ring,
+                    egui::Stroke::new(if highlighted { 2.25_f32 } else { 1.25_f32 }, color),
+                ));
             }
             if let Some(axis) = active {
                 ui.ctx().set_cursor_icon(if rotating {
